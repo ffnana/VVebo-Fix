@@ -1,10 +1,10 @@
-#!name=VVebo 时间线修复（订阅测试版）
-#!desc=修复用户主页时间线，记录本地诊断信息。启用前请停用其他 VVebo 修复模块。
+#!name=VVebo 时间线修复
+#!desc=修复 VVebo 用户主页的微博列表加载和翻页。启用前请停用其他 VVebo 修复模块。
 
 [Script]
 VVebo-Account = type=http-request, pattern=^https://api\.weibo\.cn/2/remind/unread_count\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo.js
-VVebo-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo.js, debug=true
-VVebo-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo.js, requires-body=true, max-size=2097152, debug=true
+VVebo-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo.js
+VVebo-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo.js, requires-body=true, max-size=2097152
 
 [MITM]
 hostname = %APPEND% api.weibo.cn
