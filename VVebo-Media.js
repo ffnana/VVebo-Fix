@@ -52,7 +52,7 @@
     return page.type === 'video' || page.object_type === 'video' || !!page.media_info;
   }
 
-  function diagnose(post, footer, added) {
+  function diagnose(post, footer, added, structureCount, originalKeys) {
     const path = $request.url.split('?')[0];
     const source = path.endsWith('/profile/statuses/tab') ? 'profile' :
       /\/statuses\/show(?:\.json)?$/.test(path) ? 'detail' : 'feed';
@@ -64,7 +64,40 @@
     const links = (footer.match(/https:\/\/weibo\.com\/tv\/show\//g) || []).length;
     report('sample ' + source + ' mix=' + (order.join('') || '-') +
       ' pics=' + pictureCount(post) + ' videoCard=' + Number(hasVideoCard(post)) +
-      ' links=' + links + ' updated=' + Number(added));
+      ' links=' + links + ' updated=' + Number(added) + ' struct=' + structureCount);
+    const lists = extraLists(post).map(([name, list]) => name + '=' + list.length);
+    const mediaKeys = originalKeys.filter(key =>
+      /^(mix_media_ids|mix_media_info|mix_media|media_info|video_info|video_ids|video_list|videos|media_list|pic_video|pic_video_info|url_struct|page_info|video_page_info|attachments|mix_media_detail|media_attachments)$/.test(key));
+    report('sample2 ' + source + ' fields=' + (mediaKeys.join(',') || '-') +
+      ' lists=' + (lists.join(',') || '-'));
+  }
+
+  function extraLists(post) {
+    const page = post.page_info || {};
+    const mix = post.mix_media_info || {};
+    return [
+      ['mix_media_ids', post.mix_media_ids], ['video_ids', post.video_ids],
+      ['video_list', post.video_list], ['videos', post.videos],
+      ['media_list', post.media_list], ['mix_media', post.mix_media],
+      ['mix.list', mix.list], ['mix.videos', mix.videos],
+      ['page.videos', page.videos], ['page.video_list', page.video_list],
+      ['page.media.video_list', page.media_info && page.media_info.video_list]
+    ].filter(([, list]) => Array.isArray(list) && list.length);
+  }
+
+  // 只为样本的正文网址尝试补齐链接描述，直接使用同一微博站内地址。
+  function addLinkMetadata(post, footer) {
+    if (post.url_struct != null && !Array.isArray(post.url_struct)) return 0;
+    const records = post.url_struct || [];
+    let count = 0;
+    for (const line of footer.trim().split('\n')) {
+      const [title, url] = line.split('  ');
+      if (!url || records.some(item => item && item.short_url === url)) continue;
+      records.push({ short_url: url, long_url: url, url_title: title, url_type: 0 });
+      count++;
+    }
+    if (count) post.url_struct = records;
+    return count;
   }
 
   // 只拼接微博站内的公开页面地址。视频地址使用混合列表中各自的 object_id。
@@ -74,6 +107,16 @@
     const pictures = items.some(item => item && item.type === 'pic') || pictureCount(post) > 0;
     if (!videos.length && hasVideoCard(post)) {
       videos.push({ data: post.page_info });
+    }
+    if (isSample) {
+      for (const [name, list] of extraLists(post)) {
+        for (const item of list) {
+          if (!item || item.type === 'pic') continue;
+          const candidate = typeof item === 'string' ? { object_id: item } : item;
+          if (name.includes('video') || candidate.type === 'video' || candidate.media_info ||
+              /^1034:/.test(candidate.object_id || candidate.id || '')) videos.push(candidate);
+        }
+      }
     }
     if (!isSample && (!videos.length || (!pictures && videos.length < 2))) return '';
 
@@ -86,7 +129,7 @@
         .find(value => typeof value === 'string' && /^\d{1,8}:(?:\d{16,24}|[a-f0-9]{32})$/i.test(value));
       if (!fid || seen.has(fid)) return;
       seen.add(fid);
-      links.push('视频 ' + (index + 1) + '  https://weibo.com/tv/show/' + fid);
+      links.push('视频 ' + (isSample ? seen.size : index + 1) + '  https://weibo.com/tv/show/' + fid);
     });
     const id = [post.idstr, post.mid, post.id].find(value =>
       (typeof value === 'string' || Number.isSafeInteger(value)) && /^\d{8,22}$/.test(String(value)));
@@ -113,7 +156,11 @@
             }
           }
         }
-        if (isSample) diagnose(post, footer, added);
+        if (isSample) {
+          const originalKeys = Object.keys(post);
+          const count = added ? addLinkMetadata(post, footer) : 0;
+          diagnose(post, footer, added, count, originalKeys);
+        }
         if (added) changed++;
       }
     }
