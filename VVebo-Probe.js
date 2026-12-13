@@ -1,4 +1,4 @@
-// VVebo 原生播放来源诊断 2。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放来源诊断 3。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -93,76 +93,85 @@
     return /\.(?:mp4|m3u8|m4v)(?:\?|$)/i.test(url) || /^https:\/\/[\w.-]+\.weibocdn\.com\//i.test(url) ? url : '';
   }
 
-  function streamsIn(node) {
-    const urls = node.urls || {};
-    const stream = node.stream || {};
-    const values = [urls.mp4_720p_mp4, urls.mp4_1080p_mp4, stream.hd_url, stream.url,
-      ...playbackSlots(node).map(slot => slot.value), node.hd_url, node.mp4_url];
-    return values.map(streamURL).filter(Boolean);
+  // 地址全文只在内存里比较。日志只输出预设字段名和分类结果。
+  function addressKey(url) {
+    return url.trim().replace(/^https?:/i, '').split('#')[0];
   }
 
-  function objectEntries(raw) {
-    if (Array.isArray(raw)) return raw.map(value => ['', value]);
-    if (!raw || typeof raw !== 'object') return [];
-    if (raw.object || raw.object_id || raw.short_url) return [['', raw]];
-    return Object.entries(raw);
+  const publicNames = new Set(fields.concat([
+    'url_struct', 'url_objects', 'long_url', 'object', 'data', 'urls', 'stream',
+    'stream_url', 'media_info', 'play_info', 'playback_list', 'video_info', 'video',
+    'video_list', 'videos', 'pic_infos', 'pics', 'mix_media_info', 'mix_media_ids',
+    'items', 'url', 'hd_url', 'mp4_url', 'mp4_1080p_mp4', 'page_info', 'user',
+    'cover', 'thumbnail_pic', 'original_pic', 'bmiddle_pic', 'annotations', 'pic_ids'
+  ]));
+
+  function locationName(key) {
+    if (publicNames.has(key)) return key;
+    return /^\d+$/.test(key) ? '[]' : '*';
   }
 
-  // 仅统计其他位置的候选媒体，便于区分数据缺失和关联失败。跳过被转发的另一条微博。
-  function extraStreams(post) {
-    const found = new Set();
-    function visit(node, depth) {
-      if (!node || typeof node !== 'object' || depth > 9) return;
-      for (const [name, value] of Object.entries(node)) {
-        if (name === 'retweeted_status' || (depth === 0 && name === 'page_info')) continue;
-        if (typeof value === 'string') {
-          const url = streamURL(value);
-          if (url) found.add(url.split(/[?#]/)[0]);
-        } else visit(value, depth + 1);
-      }
-    }
-    visit(post, 0);
-    return found.size;
-  }
-
-  function findSecond(post, codes, original) {
-    const target = codes[1];
+  function findSecond(post, codes, slots) {
     const records = asList(post.url_struct);
-    const record = records.find(item => shortCode(item) === target);
-    const fid = identity(record);
     const first = records.find(item => shortCode(item) === codes[0]);
-    const firstIds = [identity(first), identity(post.page_info), identity(post.page_info.media_info)].filter(Boolean);
-    const objects = objectEntries(post.url_objects);
-    const info = {objects: objects.length, id2: Number(!!fid), hits: 0, src: 'none'};
-    if (fid && firstIds.includes(fid)) return {info, url: ''};
-    const paths = new Set(original.map(slot => slot.value.replace(/^https?:/i, '').split(/[?#]/)[0]));
+    const second = records.find(item => shortCode(item) === codes[1]);
+    const target = identity(second);
+    const mainIds = [identity(first), identity(post.page_info), identity(post.page_info.media_info)].filter(Boolean);
+    const firstURLs = new Set(slots.map(slot => addressKey(slot.value)));
+    const firstPaths = new Set([...firstURLs].map(url => url.split('?')[0]));
+    const groups = new Map();
+    const seen = new Set();
     let selected = '';
-    const children = ['object', 'data', 'page_info', 'media_info', 'video_info', 'video', 'play_info'];
-    function inspect(node, source, linked, depth) {
-      if (!node || typeof node !== 'object' || depth > 5 || selected) return;
+
+    function classify(node, inherited) {
       const code = shortCode(node) || shortCode(node.url);
       const id = identity(node);
-      if ((code && code !== target) || (id && (firstIds.includes(id) || (fid && id !== fid)))) return;
-      const matched = linked || code === target || !!(fid && id === fid);
-      if (matched) {
-        info.hits++;
-        selected = streamsIn(node).find(url => !paths.has(url.replace(/^https?:/i, '').split(/[?#]/)[0])) || '';
-        if (selected) info.src = source;
+      if (inherited === 'other' || inherited === 'first') return inherited;
+      if (code === codes[0] || (id && mainIds.includes(id))) return 'first';
+      if ((code && code !== codes[1]) || (id && target && id !== target)) return 'other';
+      if (code === codes[1] || (id && id === target)) return 'second';
+      return inherited;
+    }
+
+    function candidate(value, relation, path) {
+      const url = streamURL(value);
+      if (!url) return;
+      const key = addressKey(url);
+      const samePath = firstPaths.has(key.split('?')[0]);
+      const kind = firstURLs.has(key) ? 'repeat' : samePath ? 'query' : 'distinct';
+      const field = path[path.length - 1];
+      const playable = /\.(mp4|m4v|m3u8)(?:[?#]|$)/i.test(url) || fields.includes(field) ||
+        ['hd_url', 'mp4_url', 'mp4_1080p_mp4'].includes(field);
+      const label = kind + '/' + relation + '/' + path.join('.');
+      groups.set(label, (groups.get(label) || 0) + 1);
+      seen.add(key);
+      if (selected || !playable || relation !== 'second' || kind === 'repeat') return;
+      // 同路径的查询参数可能只表示格式或时效，必须有独立编号佐证。
+      if (samePath && !(target && videoId(url) === target)) return;
+      selected = url;
+    }
+
+    function visit(node, path, inherited) {
+      if (!node || typeof node !== 'object' || path.length > 9) return;
+      const relation = path.length ? classify(node, inherited) : 'unknown';
+      for (const [key, value] of Object.entries(node)) {
+        if (key === 'retweeted_status' || (!path.length && key === 'page_info')) continue;
+        const nextPath = path.concat(locationName(key));
+        let linked = relation;
+        if (path.length && (videoId(key) || shortCode(key) || key === codes[1])) {
+          linked = classify({id: key, short_url: key === codes[1] ? 'https://t.cn/' + key : key}, relation);
+        }
+        if (typeof value === 'string') {
+          if (path.length && !path.includes('user')) linked = classify({url: value}, linked);
+          candidate(value, linked, nextPath);
+        } else if (value && typeof value === 'object') {
+          visit(value, nextPath, linked);
+        }
       }
-      for (const key of children) inspect(node[key], source, matched, depth + 1);
     }
-    inspect(record, 'struct', true, 0);
-    for (const [key, node] of objects) {
-      const keyId = videoId(key);
-      const keyCode = shortCode(key);
-      if ((keyCode && keyCode !== target) || (keyId && fid && keyId !== fid)) continue;
-      inspect(node, 'objects', keyCode === target || key === target || !!(fid && keyId === fid), 0);
-    }
-    const mix = post.mix_media_info || {};
-    for (const group of [post.pics, Array.isArray(mix) ? mix : mix.items, post.video_list, post.videos]) {
-      for (const node of asList(group)) inspect(node, 'media', false, 0);
-    }
-    return {info, url: selected};
+    visit(post, [], 'unknown');
+    const compact = [...groups.keys()].slice(0, 4).join(',') || 'none';
+    return {url: selected, total: seen.size, compact, id2: Number(!!target)};
   }
 
   function patchPost(post, source) {
@@ -170,16 +179,16 @@
     if (![post.idstr, post.mid, post.id].some(id => String(id) === sample)) return false;
     const slots = playbackSlots(post.page_info);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
+    const prefix = 'native5 ' + source + ' main=' + slots.length + ' short=' + codes.length;
     if (!slots.length || codes.length < 2) {
-      report('native4 ' + source + ' short=' + codes.length + ' main=' + slots.length + ' swap=0');
+      report(prefix + ' swap=0');
       return false;
     }
-    const {info, url} = findSecond(post, codes, slots);
-    if (url) for (const slot of slots) slot.obj[slot.key] = url;
-    report('native4 ' + source + ' short=' + codes.length + ' main=' + slots.length +
-      ' objects=' + info.objects + ' id2=' + info.id2 + ' hits=' + info.hits +
-      ' extra=' + extraStreams(post) + ' src=' + info.src + ' swap=' + Number(!!url));
-    return !!url;
+    const match = findSecond(post, codes, slots);
+    if (match.url) for (const slot of slots) slot.obj[slot.key] = match.url;
+    report(prefix + ' id2=' + match.id2 + ' extra=' + match.total + ' swap=' +
+      Number(!!match.url) + ' match=' + match.compact);
+    return !!match.url;
   }
 
   function convert(response) {
@@ -249,7 +258,7 @@
     if (clipRequest) result = {response: {status: 410}};
     else result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    report('native4 conversion-error');
+    report('native5 conversion-error');
     result = clipRequest ? {response: {status: 500}} : {};
   }
   $done(result);
