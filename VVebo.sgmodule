@@ -1,0 +1,12 @@
+#!name=VVebo 时间线修复（订阅测试版）
+#!desc=修复用户主页时间线，记录本地诊断信息。启用前请停用其他 VVebo 修复模块。
+#!arguments=repo:YOUR_NAME/YOUR_REPO,ref:main
+#!arguments-desc=在 repo 填写托管 VVebo.js 的 GitHub 用户名/仓库名。ref 默认为 main，可填写分支名或提交 SHA。两个文件放在仓库根目录。
+
+[Script]
+VVebo-Account = type=http-request, pattern=^https://api\.weibo\.cn/2/remind/unread_count\?, script-path=https://raw.githubusercontent.com/{{{repo}}}/{{{ref}}}/VVebo.js
+VVebo-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/{{{repo}}}/{{{ref}}}/VVebo.js, debug=true
+VVebo-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/{{{repo}}}/{{{ref}}}/VVebo.js, requires-body=true, max-size=2097152, debug=true
+
+[MITM]
+hostname = %APPEND% api.weibo.cn
