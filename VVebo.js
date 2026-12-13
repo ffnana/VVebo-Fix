@@ -1,7 +1,8 @@
-// VVebo 时间线订阅测试版。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 时间线日常版。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
+  const verbose = false; // 排查主页和翻页问题时可改为 true。
 
   function report(message) {
     console.log('[VVebo] ' + message);
@@ -11,7 +12,9 @@
   function rewriteRequest(url) {
     const match = url.match(/[?&]uid=([1-9]\d*)(?:&|$)/);
     if (url.indexOf('/2/remind/unread_count?') >= 0) {
-      if (match) $persistentStore.write(match[1], accountKey);
+      if (match && $persistentStore.read(accountKey) !== match[1]) {
+        $persistentStore.write(match[1], accountKey);
+      }
       return {};
     }
     // 仅在没有其他目标标识时，沿用原模块的本人主页回退逻辑。
@@ -26,7 +29,7 @@
     const query = params.filter(param => param && !param.startsWith('containerid='))
       .map(param => hasCursor ? param : param.replace(/^max_id=/, 'since_id='));
     query.push('containerid=230413' + uid + '_-_WEIBO_SECOND_PROFILE_WEIBO');
-    report(match ? 'target=uid' : 'target=self-cache');
+    if (verbose) report(match ? 'target=uid' : 'target=self-cache');
     return { url: 'https://api.weibo.cn/2/profile/statuses/tab?' + query.join('&') };
   }
 
@@ -43,7 +46,10 @@
       const code = String(data.error_code || '');
       return report('api-error=' + (/^\d{1,10}$/.test(code) ? code : 'unknown'));
     }
-    if (Array.isArray(data.statuses)) return report('native=' + data.statuses.length);
+    if (Array.isArray(data.statuses)) {
+      if (verbose || !data.statuses.length) report('native=' + data.statuses.length);
+      return {};
+    }
     const page = Array.isArray(data.cards) ? data : data.data;
     if (!page || !Array.isArray(page.cards)) return report('no-cards');
 
@@ -69,8 +75,10 @@
     collect(page.cards, 0);
     const info = page.cardlistInfo || data.cardlistInfo || {};
     const cursor = info.since_id != null ? info.since_id : page.since_id;
-    report('cards=' + page.cards.length + ' posts=' + statuses.length +
-      ' skipped=' + skipped + ' cursor=' + (cursor == null ? 'missing' : 'present'));
+    if (verbose || !statuses.length || skipped > 0) {
+      report('cards=' + page.cards.length + ' posts=' + statuses.length +
+        ' skipped=' + skipped + ' cursor=' + (cursor == null ? 'missing' : 'present'));
+    }
     // 保留服务端的空页、提示和未知格式，避免把它们伪造成正常的空时间线。
     if (!statuses.length) return {};
     const result = { statuses, total_number: 100 };
