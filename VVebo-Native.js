@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 2。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 3。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -44,7 +44,7 @@
     return Array.isArray(value) ? value.filter(Boolean) : [];
   }
 
-  // 查询范围仅为 sample 对应的微博，移动端查询只提交微博编号。
+  // 指定微博的详情响应缺少第二段播放地址时，仅使用该视频编号查询公开播放信息。
   const allowPublicLookup = true;
   function supportsAnonymousLookup() {
     if (typeof $environment === 'undefined') return false;
@@ -57,21 +57,35 @@
     'mp4_hd_mp4', 'mp4_ld_mp4', 'mp4_720p_mp4', 'mp4_sd_mp4', 'videoSrc', 'video_url'];
 
   function safeStream(value) {
-    return typeof value === 'string' &&
-      /^https:\/\/(?:[a-z0-9-]+\.)+(?:weibocdn\.com|weibo\.cn|weibo\.com|sinaimg\.cn)\/[^\s\\]+/i.test(value);
+    if (typeof value !== 'string') return '';
+    const url = value.trim().replace(/^\/\//, 'https://');
+    return /^https:\/\/(?:[a-z0-9-]+\.)+(?:weibocdn\.com|weibo\.cn|weibo\.com|sinaimg\.cn)\/[^\s\\]+$/i.test(url) ? url : '';
   }
 
-  function findStreams(item) {
+  function playbackSlots(item) {
     if (!item || typeof item !== 'object') return [];
     const sources = [item.media_info, item.urls, item].filter(Boolean);
-    const streams = [];
-    for (const source of sources) {
-      for (const key of fields) if (safeStream(source[key])) streams.push(source[key]);
-      for (const entry of asList(source.playback_list)) {
-        if (entry.play_info && safeStream(entry.play_info.url)) streams.push(entry.play_info.url);
+    const slots = [];
+    function add(obj, key) {
+      const value = obj && obj[key];
+      if (typeof value === 'string' && /^(?:https?:)?\/\//i.test(value.trim())) {
+        slots.push({obj, key, value: value.trim()});
       }
     }
-    return streams;
+    for (const source of sources) {
+      for (const key of fields) add(source, key);
+      for (const entry of asList(source.playback_list)) {
+        add(entry.play_info, 'url');
+      }
+    }
+    return slots;
+  }
+
+  function videoId(value) {
+    if (typeof value !== 'string') return '';
+    const decoded = value.replace(/%253a|%3a/ig, ':');
+    const found = decoded.match(/(?:^|[^a-z0-9])((?:1034|2017607):(?:\d{16,24}|[a-f0-9]{32}))(?![a-z0-9])/i);
+    return found ? found[1] : '';
   }
 
   function postById(data, sample) {
@@ -105,10 +119,23 @@
       if (explicit) collect(explicit);
       else if (sameOrder && group.length === codes.length && !shortCode(group[1])) collect(group[1]);
     }
-    const url = candidates.flatMap(findStreams)[0];
-    const longURL = record && typeof record.long_url === 'string' ? record.long_url : '';
-    const kind = !longURL ? 'none' : /(?:1034|2017607)(?::|%3a)\w+/i.test(longURL) ? 'video-id' : 'other';
-    return {url, kind, count: pics.length, matched: Number(!!record)};
+    const url = candidates.flatMap(playbackSlots).map(slot => safeStream(slot.value)).find(Boolean);
+    const fid = record && [record.long_url, record.object_id, record.fid, record.page_id].map(videoId).find(Boolean);
+    return {url, fid, matched: Number(!!record)};
+  }
+
+  function componentVideo(json, fid) {
+    const info = json && json.data && json.data.Component_Play_Playinfo;
+    if (!info || typeof info !== 'object') return {reason: 'no-component'};
+    const returned = [info.oid, info.object_id, info.fid].map(videoId).find(Boolean);
+    if (returned && returned !== fid) return {reason: 'id-mismatch'};
+    const variants = info.urls && typeof info.urls === 'object' ? Object.values(info.urls) : [];
+    const options = [info.stream_url_hd, info.stream_url, ...variants,
+      ...playbackSlots(info).map(slot => slot.value)];
+    const url = options.map(safeStream).find(Boolean);
+    if (url) return {url};
+    const hasURLs = options.some(value => typeof value === 'string' && /^(?:https?:)?\/\//i.test(value));
+    return {reason: hasURLs ? 'filtered-url' : 'no-stream'};
   }
 
   function tryDetail(data) {
@@ -117,47 +144,41 @@
     const post = postById(data, sample);
     if (!post || post.deleted || post.is_deleted || !post.page_info) return {};
     const codes = codesFor(post);
-    if (codes.length < 2) return report('native2 short=' + codes.length + ' swap=0');
+    if (codes.length < 2) return report('native3 short=' + codes.length + ' swap=0');
     const current = post.page_info;
-    const original = findStreams(current);
+    const original = playbackSlots(current);
     const local = selectedVideo(post, codes);
-    const summary = 'native2 short=' + codes.length + ' mapped=' + local.matched + ' long=' + local.kind;
+    const http = original.filter(slot => /^http:\/\//i.test(slot.value)).length;
+    const summary = 'native3 short=' + codes.length + ' main=' + original.length + ' http=' + http +
+      ' mapped=' + local.matched + ' id2=' + Number(!!local.fid);
     const finish = (reason, changed) => {
       report(summary + ' ' + reason + ' swap=' + Number(changed > 0));
       return changed ? {body: JSON.stringify(data)} : {};
     };
-    if (!original.length) return finish('reason=no-original', 0);
+    if (!original.length) return finish('reason=no-slots', 0);
+    const first = asList(post.url_struct).find(item => shortCode(item) === codes[0]);
+    const firstIds = [current.object_id, current.fid, current.page_id, first && first.long_url].map(videoId);
+    if (local.fid && firstIds.includes(local.fid)) return finish('reason=same-id', 0);
 
     // 仅替换原生卡片的播放地址，保留原封面作为对照。
     function replace(url, source) {
-      if (original.some(old => old.split('?')[0] === url.split('?')[0])) {
+      const resource = value => value.replace(/^https?:/i, '').split(/[?#]/)[0];
+      if (original.some(slot => resource(slot.value) === resource(url))) {
         return finish(source + ' reason=same-stream', 0);
       }
-      let changed = 0;
-      for (const obj of [current.media_info, current.urls, current]) {
-        if (!obj || typeof obj !== 'object') continue;
-        for (const key of fields) {
-          if (typeof obj[key] === 'string' && /^https?:\/\//i.test(obj[key])) {
-            obj[key] = url;
-            changed++;
-          }
-        }
-        for (const entry of asList(obj.playback_list)) {
-          if (entry.play_info && safeStream(entry.play_info.url)) {
-            entry.play_info.url = url;
-            changed++;
-          }
-        }
-      }
-      return finish(source + ' fields=' + changed, changed);
+      for (const slot of original) slot.obj[slot.key] = url;
+      return finish(source + ' fields=' + original.length, original.length);
     }
     if (local.url) return replace(local.url, 'source=detail');
+    if (!local.fid) return finish('reason=no-id', 0);
     if (!allowPublicLookup || typeof $httpClient === 'undefined') return finish('reason=local-only', 0);
     if (!supportsAnonymousLookup()) return finish('reason=surge-version', 0);
 
-    $httpClient.get({
-      url: 'https://m.weibo.cn/statuses/show?id=' + sample,
-      headers: {Accept: 'application/json'},
+    const payload = {Component_Play_Playinfo: {oid: local.fid}};
+    $httpClient.post({
+      url: 'https://weibo.com/tv/api/component?page=' + encodeURIComponent('/tv/show/' + local.fid),
+      headers: {Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'data=' + encodeURIComponent(JSON.stringify(payload)),
       'auto-redirect': false,
       'auto-cookie': false,
       timeout: 3
@@ -165,23 +186,16 @@
       let result;
       try {
         const status = response && Number(response.status);
-        if (error || !status) result = finish('public=network', 0);
-        else if (status !== 200) result = finish('public=' + status, 0);
+        if (status && status !== 200) result = finish('tv=' + status, 0);
+        else if (error || !status) result = finish('tv=network', 0);
         else if (typeof body !== 'string' || body.length > 2000000 || !/^\s*\{/.test(body)) {
-          result = finish('public=unexpected', 0);
+          result = finish('tv=unexpected', 0);
         } else {
-          const json = JSON.parse(body);
-          const mobile = postById(json, sample);
-          if (!mobile || mobile.deleted || mobile.is_deleted || json.error || Number(json.ok) === 0) {
-            result = finish('public=unavailable', 0);
-          } else {
-            const found = selectedVideo(mobile, codes);
-            const source = 'public=200 picsVideo=' + found.count;
-            result = found.url ? replace(found.url, source) : finish(source + ' reason=no-second', 0);
-          }
+          const found = componentVideo(JSON.parse(body), local.fid);
+          result = found.url ? replace(found.url, 'tv=200') : finish('tv=200 reason=' + found.reason, 0);
         }
       } catch (_) {
-        result = finish('public=parse-error', 0);
+        result = finish('tv=parse-error', 0);
       }
       $done(result);
     });
@@ -247,6 +261,6 @@
     const result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
     if (result !== undefined) $done(result);
   } catch (_) {
-    $done(report('native2 error=conversion swap=0'));
+    $done(report('native3 error=conversion swap=0'));
   }
 })();
