@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native13。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native14。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -64,7 +64,7 @@
       if (/^(?:bid|mblogid)=/.test(part)) return part.split('=')[0] + '=' + shortMid(sample);
       return part;
     });
-    report('native13 card ' + (isDetail ? 'detail paired=' + Number(paired) : 'comments') + ' item=' + (index + 1));
+    report('native14 card ' + (isDetail ? 'detail paired=' + Number(paired) : 'comments') + ' item=' + (index + 1));
     return {url: url.slice(0, url.indexOf('?') + 1) + query.join('&')};
   }
 
@@ -136,7 +136,8 @@
 
   const args = typeof $argument === 'string' ? $argument.split('|') : [];
   const sample = /^[1-9]\d{7,21}$/.test(args[0]) ? args[0] : '';
-  const cardsMode = args[1] === 'cards';
+  const gridMode = args[1] === 'grid';
+  const cardsMode = args[1] === 'cards' || gridMode;
   const detailPath = /^https:\/\/api\.weibo\.cn\/2\/statuses\/show(?:\.json)?(?:\?|$)/;
   const cardPath = /^https:\/\/api\.weibo\.cn\/2\/(?:statuses\/show|comments\/(?:show|build_comments))(?:\.json)?\?/;
 
@@ -368,7 +369,7 @@
     if (valid) index = repeat || retry ? last.index : (last.index + 1) % size;
     const name = index === count ? 'photo' : (index + 1) + '/' + count;
     const distinct = new Set(oids.filter(Boolean)).size;
-    const label = 'native13 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
+    const label = 'native14 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
     const previous = valid && Array.isArray(last.fingerprints) ? last.fingerprints : [];
     function save(success, fingerprints) {
       if (repeat && !success) return;
@@ -485,9 +486,9 @@
   }
 
   // 在详情日志中带上最近一次命中样本的主页统计，按样本编号和时间核对。
-  const profileKey = 'vvebo_native13_profile';
+  const profileKey = 'vvebo_native14_profile';
   function recordProfile(stats) {
-    report('native13 profile ' + profileSummary(stats));
+    report('native14 profile ' + profileSummary(stats));
     try {
       $persistentStore.write(JSON.stringify({...stats, sample, time: Date.now()}), profileKey);
     } catch (_) { /* 统计写入失败时照常返回时间线。 */ }
@@ -511,13 +512,83 @@
     return 'profile=unknown';
   }
 
+  function imageAddress(value) {
+    const raw = typeof value === 'string' ? value : value && value.url;
+    if (typeof raw !== 'string') return '';
+    const url = raw.trim().replace(/^(?:http:)?\/\//i, 'https://');
+    return /^https:\/\/(?:[a-z0-9-]+\.)+sinaimg\.(?:cn|com)\/[^\s\\?#]+\.(?:jpe?g|png|webp|gif)(?:\?[^\s\\]*)?$/i.test(url) ? url : '';
+  }
+
+  // 保留实际图片的多尺寸信息。老接口有时仅在“查看图片”记录里提供它。
+  function photoTile(post, pid, index) {
+    const records = [post, ...asList(post.url_struct)];
+    const record = records.find(item => item.pic_infos && item.pic_infos[pid]);
+    const pic = asList(post.pics).find(item => item.pid === pid || item.pic_id === pid);
+    const info = (record && record.pic_infos[pid]) || pic || {};
+    const legacy = asList(post.pic_urls)[index];
+    const options = [info.large, info.original, info.largest, info.bmiddle, info.thumbnail, info.url,
+      pic && pic.url, legacy && legacy.thumbnail_pic];
+    if (index === 0) options.push(post.original_pic, post.bmiddle_pic, post.thumbnail_pic);
+    const url = options.map(imageAddress).find(Boolean) || 'https://wx1.sinaimg.cn/large/' + pid + '.jpg';
+    return {...info, pid, pic_id: pid, type: info.type || 'pic', url: imageAddress(info.url) || url,
+      thumbnail: info.thumbnail || {url}, bmiddle: info.bmiddle || {url}, large: info.large || {url},
+      original: info.original || {url}, largest: info.largest || {url}, mw2000: info.mw2000 || {url}};
+  }
+
+  // 一份混排列表供支持视频的客户端读取，同时提供旧版网格使用的封面及动态图片字段。
+  function gridView(post, codes, oids, rows) {
+    const order = asList(post.mix_media_ids);
+    if (order.length > 9 || rows.slice(1).some(row => !row)) return null;
+    const items = [], pics = [], infos = Object.create(null), ids = [];
+    let photoIndex = 0;
+    for (const item of order) {
+      const code = shortCode(item);
+      const index = codes.indexOf(code);
+      if (index < 0) {
+        const pid = typeof item === 'string' ? item : item.pic_id || item.id;
+        if (typeof pid !== 'string' || !/^[a-z0-9][a-z0-9_-]{7,63}$/i.test(pid) || infos[pid]) return null;
+        const photo = photoTile(post, pid, photoIndex++);
+        items.push({type: 'pic', id: pid, data: photo});
+        pics.push(photo);
+        infos[pid] = photo;
+        ids.push(pid);
+        continue;
+      }
+      const card = index === 0 ? post.page_info : rows[index].page_info;
+      const url = imageAddress(card.page_pic);
+      const stream = playbackSlots(card).map(slot => streamURL(slot.value)).find(Boolean);
+      const cover = url.split('?')[0].match(/\/([a-z0-9_-]+)\.[a-z0-9]+$/i);
+      if (!cover || !stream || !oids[index] || infos[cover[1]]) return null;
+      const pid = cover[1];
+      const size = {url};
+      const tile = {pid, pic_id: pid, url, thumbnail: size, bmiddle: size, large: size,
+        original: size, largest: size, mw2000: size, video_object_id: oids[index]};
+      ids.push(pid);
+      infos[pid] = {...tile, type: 'livephoto', video: stream, video_hd: stream};
+      pics.push({...tile, type: 'video', videoSrc: stream, object_id: oids[index]});
+      items.push({type: 'video', id: typeof item === 'string' ? item : card.short_url, data: card});
+    }
+    if (items.length !== photoIndex + codes.length || photoIndex < photoIds(post).length ||
+        Number(post.pic_num) > photoIndex) return null;
+    const view = {...post, mix_media_info: {items}, pics, pic_infos: infos, pic_ids: ids,
+      pic_num: ids.length, pic_urls: pics.map(pic => ({thumbnail_pic: imageAddress(pic.thumbnail) || pic.url}))};
+    // 单视频卡片会占用整个媒体区域，构造完整网格后才移除它。
+    delete view.page_info;
+    removeVideoLinks(view, codes);
+    return view;
+  }
+
   function expandProfile(data, converted) {
     const fallback = converted ? {body: JSON.stringify(data)} : {};
     if (!cardsMode || !sample) return fallback;
-    const statuses = data.statuses;
-    const position = statuses.findIndex(isSample);
+    const position = data.statuses.findIndex(isSample);
     if (position < 0) return fallback;
-    const post = statuses[position];
+    return loadMedia(data, data.statuses[position], position, fallback);
+  }
+
+  function loadMedia(data, post, position, fallback) {
+    const detail = position < 0;
+    const statuses = detail ? [] : data.statuses;
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const oids = videoIds(post, codes);
     const slots = playbackSlots(post.page_info);
@@ -525,7 +596,8 @@
       main: slots.length, added: 0, pending: 0, dates: 0};
     // 仅展开指定样本，最多并行查询四段。第一段使用主页已有播放信息。
     if (codes.length < 2 || codes.length > 5 || !slots.length) {
-      recordProfile(stats);
+      if (detail) report('native14 grid detail fallback=incomplete');
+      else recordProfile(stats);
       return fallback;
     }
     const existing = new Set();
@@ -543,7 +615,14 @@
       let result = fallback;
       try {
         const ready = rows.filter(row => row && !existing.has(row.idstr));
-        if (ready.length) {
+        const grid = gridMode && gridView(post, codes, oids, rows);
+        if (grid) {
+          const body = JSON.stringify(data, (key, value) => value === post ? grid : value);
+          result = {body};
+          report('native14 grid ' + (detail ? 'detail' : 'profile') + ' tiles=' + grid.pic_num +
+            ' videos=' + codes.length);
+        } else if (!detail && ready.length) {
+          if (gridMode) report('native14 grid profile fallback=cards ready=' + ready.length);
           const expanded = statuses.slice();
           expanded.splice(beforeOriginal ? position : position + 1, 0, ...ready);
           result = {body: JSON.stringify({...data, statuses: expanded})};
@@ -551,10 +630,11 @@
           stats.dates = new Set([post.created_at, ...ready.map(row => row.created_at)]).size - 1;
         }
       } catch (_) {
-        report('native13 profile conversion-error');
+        report('native14 media conversion-error');
       }
       stats.pending = remaining;
-      recordProfile(stats);
+      if (!detail) recordProfile(stats);
+      else if (result === fallback) report('native14 grid detail fallback=original ready=' + rows.filter(Boolean).length);
       $done(result);
     }
     if (typeof setTimeout === 'function') setTimeout(finish, 4200);
@@ -584,7 +664,7 @@
     const oids = videoIds(post, codes);
     const oid = oids[index];
     const slots = playbackSlots(post.page_info);
-    const label = 'native13 card item=' + (index + 1) + '/' + codes.length;
+    const label = 'native14 card item=' + (index + 1) + '/' + codes.length;
     if (!slots.length || !oid || oids.indexOf(oid) !== index || oid === identity(post.page_info)) {
       return report(label + ' swap=0 no-match');
     }
@@ -611,12 +691,13 @@
   function patchDetail(post, data, index) {
     if (cardsMode) {
       if (index) return cardDetail(post, data, index);
-      return report('native13 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
+      if (gridMode) return loadMedia(data, post, -1, {});
+      return report('native14 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
     }
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const count = codes.length || videos.length;
-    if (count < 2) return report('native13 detail swap=0 no-list');
+    if (count < 2) return report('native14 detail swap=0 no-list');
     const picture = pictureView(post, codes);
     const oids = videoIds(post, codes);
     const turn = nextTurn(count, !!picture, codes, oids);
@@ -663,8 +744,8 @@
     const target = isDetail && detailTarget($request.url);
     if (isDetail && !target) return {};
     const index = isDetail ? selectedCard() || target.index : 0;
-    const context = index ? 'native13 card item=' + (index + 1) + ' swap=0 ' :
-      isDetail ? 'native13 detail swap=0 ' : '';
+    const context = index ? 'native14 card item=' + (index + 1) + ' swap=0 ' :
+      isDetail ? 'native14 detail swap=0 ' : '';
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
     try {
@@ -724,7 +805,7 @@
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native13 conversion-error');
+    result = report('native14 conversion-error');
   }
   if (result !== pending) $done(result);
 })();
