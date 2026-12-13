@@ -34,137 +34,152 @@
     return { url: 'https://api.weibo.cn/2/profile/statuses/tab?' + query.join('&') };
   }
 
-  function mediaItems(post) {
-    const mix = post.mix_media_info;
-    if (Array.isArray(mix)) return mix;
-    return mix && Array.isArray(mix.items) ? mix.items : [];
+  // 只保留当前样本的站内媒体标识，读取时再次验证。短链仅在用户点选后打开。
+  const cacheKey = 'vvebo_media_sample_v3';
+  const listPath = /^https:\/\/api\.weibo\.cn\/__vvebo_media__\/list\/?(?:\?|$)/;
+  const shortPattern = /^https?:\/\/t\.cn\/([a-z0-9]{4,24})\/?$/i;
+  const fidPattern = /^(?:1034|2017607):(?:\d{16,24}|[a-f0-9]{32})$/i;
+
+  function shortCode(value) {
+    const match = typeof value === 'string' && value.trim().match(shortPattern);
+    return match ? match[1] : '';
   }
 
-  function pictureCount(post) {
-    return Math.max(Array.isArray(post.pic_ids) ? post.pic_ids.length : 0,
-      Array.isArray(post.pics) ? post.pics.length : 0,
-      post.pic_infos ? Object.keys(post.pic_infos).length : 0,
-      Number(post.pic_num) || 0);
+  function videoId(value) {
+    if (typeof value !== 'string') return '';
+    const raw = value.replace(/%3A/ig, ':').replace(/^https?:\/\/weibo\.com\/tv\/show\//i, '');
+    return fidPattern.test(raw) ? raw : '';
   }
 
-  function hasVideoCard(post) {
-    const page = post.page_info || {};
-    return page.type === 'video' || page.object_type === 'video' || !!page.media_info;
+  function identify(item) {
+    if (typeof item === 'string') return {code: shortCode(item), fid: videoId(item)};
+    if (!item || typeof item !== 'object' || item.type === 'pic') return {};
+    const data = item.data || item;
+    const media = data.media_info || {};
+    const values = [item.id, item.short_url, item.url_short, item.object_id, data.object_id,
+      data.fid, data.id, data.page_id, data.short_url, data.url_short, media.object_id, media.fid];
+    return {code: values.map(shortCode).find(Boolean), fid: values.map(videoId).find(Boolean)};
   }
 
-  function diagnose(post, footer, added, structureCount, originalKeys) {
+  function inspect(post) {
+    const ids = Array.isArray(post.mix_media_ids) ? post.mix_media_ids : [];
+    const pics = new Set(Array.isArray(post.pic_ids) ? post.pic_ids : []);
+    const records = Array.isArray(post.url_struct) ? post.url_struct.filter(Boolean) : [];
+    const mix = post.mix_media_info || {};
+    const types = [];
+    const entries = [];
+    const seen = new Set();
+    function add(item) {
+      const {code, fid} = identify(item);
+      if (!code && !fid) return false;
+      const value = code || fid;
+      if (!seen.has(value) && entries.length < 30) {
+        seen.add(value);
+        entries.push(value);
+      }
+      return true;
+    }
+    for (const item of ids) {
+      if (pics.has(item) || (item && item.type === 'pic')) types.push('P');
+      else if (add(item)) types.push(identify(item).code ? 'T' : 'V');
+      else if (typeof item === 'string') types.push(/^\d+$/.test(item) ? 'N' : 'S');
+      else types.push('O');
+    }
+    // 每次采用最完整的单一来源，避免同一个视频的短链和编号重复出现。
+    const sources = [Array.isArray(mix) ? mix : mix.items, post.video_list, post.video_ids,
+      post.videos, post.media_list, mix.list, mix.videos, post.page_info && post.page_info.video_list];
+    for (const list of sources) {
+      if (!Array.isArray(list) || list.length <= entries.length) continue;
+      const other = new Set();
+      for (const item of list) {
+        const {code, fid} = identify(item);
+        if (code || fid) other.add(code || fid);
+      }
+      if (other.size > entries.length) entries.splice(0, entries.length, ...Array.from(other).slice(0, 30));
+    }
+    if (!entries.length) add(post.page_info);
+    return {entries, types: types.join('') || '-', records};
+  }
+
+  function cachedEntries() {
+    try {
+      const saved = JSON.parse($persistentStore.read(cacheKey) || 'null');
+      if (!sample || !saved || saved.post !== sample || !Array.isArray(saved.entries)) return [];
+      return saved.entries.filter(value => typeof value === 'string' &&
+        (/^[a-z0-9]{4,24}$/i.test(value) || fidPattern.test(value))).slice(0, 30);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function listResponse() {
+    const entries = cachedEntries();
+    const buttons = entries.map((value, index) => {
+      const url = fidPattern.test(value) ? 'https://weibo.com/tv/show/' + value : 'https://t.cn/' + value;
+      return `<a href="${url}" rel="noreferrer">视频 ${index + 1}<span>›</span></a>`;
+    });
+    const empty = sample ? '请先在 VVebo 刷新包含这条微博的页面，再重新载入。' : '请在模块参数 sample 填入微博编号。';
+    const body = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1"><title>VVebo 视频选集</title>
+      <style>:root{color-scheme:light dark}body{font:17px -apple-system,system-ui,sans-serif;max-width:32rem;margin:8vh auto;padding:0 6vw}h1{font-size:28px}p{line-height:1.6}a{display:flex;justify-content:space-between;padding:18px 16px;margin:10px 0;background:rgba(120,135,160,.12);border-radius:14px;color:inherit;text-decoration:none}span{color:#3986e4;font-weight:bold}a:active{background:rgba(90,140,200,.28)}</style>
+      <main><h1>视频选集</h1>${buttons.length ? buttons.join('') : `<p>${empty}</p>`}
+      ${sample ? `<a rel="noreferrer" href="https://m.weibo.cn/detail/${sample}">查看完整微博<span>↗</span></a>` : ''}</main></html>`;
+    return {response: {status: 200, headers: {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      'Referrer-Policy': 'no-referrer'
+    }, body}};
+  }
+
+  function applySample(post) {
+    const {entries, types, records} = inspect(post);
+    let best = cachedEntries();
+    if (entries.length && entries.length >= best.length && entries.join(',') !== best.join(',')) {
+      if ($persistentStore.write(JSON.stringify({post: sample, entries}), cacheKey)) best = entries;
+    }
+    const lines = [];
+    const structures = [];
+    const text = [post.text, post.text_raw].filter(value => typeof value === 'string').join('\n');
+    entries.forEach((value, index) => {
+      if (fidPattern.test(value) || text.includes('t.cn/' + value)) return;
+      const record = records.find(item => shortCode(item.short_url) === value);
+      const title = '视频 ' + (index + 1);
+      const url = record ? record.short_url : 'http://t.cn/' + value;
+      lines.push(title + ' ' + url);
+      if (!record) structures.push({short_url: url, long_url: 'https://t.cn/' + value, url_type: 0, url_title: title});
+    });
+    let changed = false;
+    if (lines.length) {
+      for (const key of ['text', 'text_raw']) {
+        if (typeof post[key] !== 'string') continue;
+        post[key] += '\n\n' + lines.join('\n');
+        changed = true;
+      }
+      if (changed && structures.length && (post.url_struct == null || Array.isArray(post.url_struct))) {
+        post.url_struct = records.concat(structures);
+      }
+    }
     const path = $request.url.split('?')[0];
     const source = path.endsWith('/profile/statuses/tab') ? 'profile' :
       /\/statuses\/show(?:\.json)?$/.test(path) ? 'detail' : 'feed';
-    const order = mediaItems(post).map(item => {
-      if (item && item.type === 'pic') return 'P';
-      if (item && item.type === 'video') return 'V';
-      return '?';
-    });
-    const links = (footer.match(/https:\/\/weibo\.com\/tv\/show\//g) || []).length;
-    report('sample ' + source + ' mix=' + (order.join('') || '-') +
-      ' pics=' + pictureCount(post) + ' videoCard=' + Number(hasVideoCard(post)) +
-      ' links=' + links + ' updated=' + Number(added) + ' struct=' + structureCount);
-    const lists = extraLists(post).map(([name, list]) => name + '=' + list.length);
-    const mediaKeys = originalKeys.filter(key =>
-      /^(mix_media_ids|mix_media_info|mix_media|media_info|video_info|video_ids|video_list|videos|media_list|pic_video|pic_video_info|url_struct|page_info|video_page_info|attachments|mix_media_detail|media_attachments)$/.test(key));
-    report('sample2 ' + source + ' fields=' + (mediaKeys.join(',') || '-') +
-      ' lists=' + (lists.join(',') || '-'));
-  }
-
-  function extraLists(post) {
-    const page = post.page_info || {};
-    const mix = post.mix_media_info || {};
-    return [
-      ['mix_media_ids', post.mix_media_ids], ['video_ids', post.video_ids],
-      ['video_list', post.video_list], ['videos', post.videos],
-      ['media_list', post.media_list], ['mix_media', post.mix_media],
-      ['mix.list', mix.list], ['mix.videos', mix.videos],
-      ['page.videos', page.videos], ['page.video_list', page.video_list],
-      ['page.media.video_list', page.media_info && page.media_info.video_list]
-    ].filter(([, list]) => Array.isArray(list) && list.length);
-  }
-
-  // 只为样本的正文网址尝试补齐链接描述，直接使用同一微博站内地址。
-  function addLinkMetadata(post, footer) {
-    if (post.url_struct != null && !Array.isArray(post.url_struct)) return 0;
-    const records = post.url_struct || [];
-    let count = 0;
-    for (const line of footer.trim().split('\n')) {
-      const [title, url] = line.split('  ');
-      if (!url || records.some(item => item && item.short_url === url)) continue;
-      records.push({ short_url: url, long_url: url, url_title: title, url_type: 0 });
-      count++;
-    }
-    if (count) post.url_struct = records;
-    return count;
-  }
-
-  // 只拼接微博站内的公开页面地址。视频地址使用混合列表中各自的 object_id。
-  function mediaFooter(post, isSample) {
-    const items = mediaItems(post);
-    const videos = items.filter(item => item && item.type === 'video');
-    const pictures = items.some(item => item && item.type === 'pic') || pictureCount(post) > 0;
-    if (!videos.length && hasVideoCard(post)) {
-      videos.push({ data: post.page_info });
-    }
-    if (isSample) {
-      for (const [name, list] of extraLists(post)) {
-        for (const item of list) {
-          if (!item || item.type === 'pic') continue;
-          const candidate = typeof item === 'string' ? { object_id: item } : item;
-          if (name.includes('video') || candidate.type === 'video' || candidate.media_info ||
-              /^1034:/.test(candidate.object_id || candidate.id || '')) videos.push(candidate);
-        }
-      }
-    }
-    if (!isSample && (!videos.length || (!pictures && videos.length < 2))) return '';
-
-    const links = [];
-    const seen = new Set();
-    videos.forEach((video, index) => {
-      const info = video.data || video;
-      const media = info.media_info || {};
-      const fid = [info.object_id, info.fid, video.object_id, video.id, info.page_id, media.object_id, media.fid]
-        .find(value => typeof value === 'string' && /^\d{1,8}:(?:\d{16,24}|[a-f0-9]{32})$/i.test(value));
-      if (!fid || seen.has(fid)) return;
-      seen.add(fid);
-      links.push('视频 ' + (isSample ? seen.size : index + 1) + '  https://weibo.com/tv/show/' + fid);
-    });
-    const id = [post.idstr, post.mid, post.id].find(value =>
-      (typeof value === 'string' || Number.isSafeInteger(value)) && /^\d{8,22}$/.test(String(value)));
-    if (id) links.push('查看完整微博  https://m.weibo.cn/detail/' + id);
-    if (!links.length) return '';
-    return '\n\n' + links.join('\n');
+    report('sample3 ' + source + ' ids=' + types + ' found=' + entries.length +
+      ' added=' + (changed ? lines.length : 0) + ' list=' + best.length);
+    return changed;
   }
 
   function addMedia(posts) {
-    let changed = 0;
+    if (!sample) return false;
+    let changed = false;
     for (const entry of posts) {
       if (!entry || typeof entry !== 'object') continue;
       const status = entry.mblog || entry;
       for (const post of [status, status.retweeted_status]) {
         if (!post || post.deleted || post.is_deleted) continue;
-        const isSample = sample && [post.idstr, post.mid, post.id].some(id => String(id) === sample);
-        const footer = mediaFooter(post, isSample);
-        let added = false;
-        if (footer) {
-          for (const key of ['text', 'text_raw']) {
-            if (typeof post[key] === 'string' && !post[key].includes(footer)) {
-              post[key] += footer;
-              added = true;
-            }
-          }
+        if ([post.idstr, post.mid, post.id].some(id => String(id) === sample)) {
+          if (applySample(post)) changed = true;
         }
-        if (isSample) {
-          const originalKeys = Object.keys(post);
-          const count = added ? addLinkMetadata(post, footer) : 0;
-          diagnose(post, footer, added, count, originalKeys);
-        }
-        if (added) changed++;
       }
     }
-    if (sample || verbose) report('media posts=' + posts.length + ' updated=' + changed);
     return changed;
   }
 
@@ -228,7 +243,8 @@
 
   let result;
   try {
-    result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
+    if (listPath.test($request.url)) result = listResponse();
+    else result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
     result = report('conversion-error');
   }
