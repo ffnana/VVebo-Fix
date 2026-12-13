@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native14。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native15。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -64,7 +64,7 @@
       if (/^(?:bid|mblogid)=/.test(part)) return part.split('=')[0] + '=' + shortMid(sample);
       return part;
     });
-    report('native14 card ' + (isDetail ? 'detail paired=' + Number(paired) : 'comments') + ' item=' + (index + 1));
+    report('native15 card ' + (isDetail ? 'detail paired=' + Number(paired) : 'comments') + ' item=' + (index + 1));
     return {url: url.slice(0, url.indexOf('?') + 1) + query.join('&')};
   }
 
@@ -369,7 +369,7 @@
     if (valid) index = repeat || retry ? last.index : (last.index + 1) % size;
     const name = index === count ? 'photo' : (index + 1) + '/' + count;
     const distinct = new Set(oids.filter(Boolean)).size;
-    const label = 'native14 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
+    const label = 'native15 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
     const previous = valid && Array.isArray(last.fingerprints) ? last.fingerprints : [];
     function save(success, fingerprints) {
       if (repeat && !success) return;
@@ -486,9 +486,9 @@
   }
 
   // 在详情日志中带上最近一次命中样本的主页统计，按样本编号和时间核对。
-  const profileKey = 'vvebo_native14_profile';
+  const profileKey = 'vvebo_native15_profile';
   function recordProfile(stats) {
-    report('native14 profile ' + profileSummary(stats));
+    report('native15 profile ' + profileSummary(stats));
     try {
       $persistentStore.write(JSON.stringify({...stats, sample, time: Date.now()}), profileKey);
     } catch (_) { /* 统计写入失败时照常返回时间线。 */ }
@@ -519,6 +519,38 @@
     return /^https:\/\/(?:[a-z0-9-]+\.)+sinaimg\.(?:cn|com)\/[^\s\\?#]+\.(?:jpe?g|png|webp|gif)(?:\?[^\s\\]*)?$/i.test(url) ? url : '';
   }
 
+  function variant(url, size) {
+    // 仅替换微博公开图片的标准尺寸路径，带查询参数的资源沿用其完整地址。
+    return url.replace(/^(https:\/\/wx[1-4]\.sinaimg\.cn\/)(?:large|original|thumbnail|bmiddle|mw\d+|orj\d+|thumb\d+)(\/[\w-]+\.(?:jpe?g|png|webp|gif))$/i,
+      (_, host, file) => host + size + file);
+  }
+
+  function pictureSizes(pid, url, info) {
+    const source = [info.original, info.largest, info.large, info.bmiddle, info.thumbnail, info]
+      .find(size => size && Number(size.width) > 0 && Number(size.height) > 0);
+    // 常见微博图片编号末尾包含按 36 进制编码的宽高。缺少尺寸时给网格方形占位。
+    const encoded = pid.match(/[jpg]3([0-9a-z]{3})([0-9a-z]{3})[0-9a-z]{3}$/i);
+    const w = Number(source && source.width) || (encoded && parseInt(encoded[1], 36)) || 440;
+    const h = Number(source && source.height) || (encoded && parseInt(encoded[2], 36)) || 440;
+    function size(key, path, limit) {
+      const saved = info[key];
+      const scale = limit ? Math.min(1, limit / w) : 1;
+      return {
+        url: imageAddress(saved) || variant(url, path),
+        width: Number(saved && saved.width) || Math.max(1, Math.round(w * scale)),
+        height: Number(saved && saved.height) || Math.max(1, Math.round(h * scale))
+      };
+    }
+    const thumbnail = size('thumbnail', 'thumbnail', 120);
+    const bmiddle = size('bmiddle', 'bmiddle', 440);
+    const large = size('large', 'large');
+    const original = size('original', 'large');
+    return {...info, pid, pic_id: pid, pic_status: 0, photo_tag: 0, width: w, height: h,
+      url: bmiddle.url, thumbnail, bmiddle, large, original,
+      largest: size('largest', 'large'), mw2000: size('mw2000', 'mw2000', 2000),
+      thumbnail_pic: thumbnail.url, bmiddle_pic: bmiddle.url, original_pic: original.url};
+  }
+
   // 保留实际图片的多尺寸信息。老接口有时仅在“查看图片”记录里提供它。
   function photoTile(post, pid, index) {
     const records = [post, ...asList(post.url_struct)];
@@ -530,9 +562,12 @@
       pic && pic.url, legacy && legacy.thumbnail_pic];
     if (index === 0) options.push(post.original_pic, post.bmiddle_pic, post.thumbnail_pic);
     const url = options.map(imageAddress).find(Boolean) || 'https://wx1.sinaimg.cn/large/' + pid + '.jpg';
-    return {...info, pid, pic_id: pid, type: info.type || 'pic', url: imageAddress(info.url) || url,
-      thumbnail: info.thumbnail || {url}, bmiddle: info.bmiddle || {url}, large: info.large || {url},
-      original: info.original || {url}, largest: info.largest || {url}, mw2000: info.mw2000 || {url}};
+    return pictureSizes(pid, url, {...info, type: info.type || 'pic'});
+  }
+
+  function legacyPicture(pic) {
+    return {pid: pic.pid, pic_id: pic.pic_id, thumbnail_pic: pic.thumbnail_pic,
+      bmiddle_pic: pic.bmiddle_pic, original_pic: pic.original_pic};
   }
 
   // 一份混排列表供支持视频的客户端读取，同时提供旧版网格使用的封面及动态图片字段。
@@ -560,9 +595,7 @@
       const cover = url.split('?')[0].match(/\/([a-z0-9_-]+)\.[a-z0-9]+$/i);
       if (!cover || !stream || !oids[index] || infos[cover[1]]) return null;
       const pid = cover[1];
-      const size = {url};
-      const tile = {pid, pic_id: pid, url, thumbnail: size, bmiddle: size, large: size,
-        original: size, largest: size, mw2000: size, video_object_id: oids[index]};
+      const tile = pictureSizes(pid, url, {video_object_id: oids[index]});
       ids.push(pid);
       infos[pid] = {...tile, type: 'livephoto', video: stream, video_hd: stream};
       pics.push({...tile, type: 'video', videoSrc: stream, object_id: oids[index]});
@@ -571,11 +604,52 @@
     if (items.length !== photoIndex + codes.length || photoIndex < photoIds(post).length ||
         Number(post.pic_num) > photoIndex) return null;
     const view = {...post, mix_media_info: {items}, pics, pic_infos: infos, pic_ids: ids,
-      pic_num: ids.length, pic_urls: pics.map(pic => ({thumbnail_pic: imageAddress(pic.thumbnail) || pic.url}))};
+      pic_num: ids.length, pic_urls: pics.map(legacyPicture), thumbnail_pic: pics[0].thumbnail_pic,
+      bmiddle_pic: pics[0].bmiddle_pic, original_pic: pics[0].original_pic};
     // 单视频卡片会占用整个媒体区域，构造完整网格后才移除它。
     delete view.page_info;
     removeVideoLinks(view, codes);
     return view;
+  }
+
+  // 仅在样本详情中抽查封面和图片。只读响应开头，日志记录状态及图片文件头。
+  function checkGridImages(grid, result, label) {
+    const cover = grid.pics.find(pic => pic.type === 'video');
+    const photo = grid.pics.find(pic => pic.type !== 'video');
+    const checks = {cover: cover && cover.thumbnail_pic, photo: photo && photo.original_pic};
+    const status = {cover: 'skip', photo: 'skip'};
+    const keys = Object.keys(checks).filter(key => /^https:\/\/wx[1-4]\.sinaimg\.cn\/[\w-]+\/[\w-]+\.(?:jpe?g|png|webp|gif)$/i.test(checks[key]));
+    if (!keys.length || typeof $httpClient.get !== 'function') {
+      report(label + ' check=skip');
+      return $done(result);
+    }
+    let finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      report(label + ' cover=' + status.cover + ' photo=' + status.photo);
+      $done(result);
+    }
+    for (const key of keys) status[key] = 'timeout';
+    if (typeof setTimeout === 'function') setTimeout(finish, 1150);
+    for (const key of keys) {
+      const options = {url: checks[key], headers: {Range: 'bytes=0-31'}, timeout: 1,
+        'binary-mode': true, 'auto-redirect': false, 'auto-cookie': false};
+      function received(error, response, bytes) {
+        if (finished) return;
+        const code = Number(response && response.status) || 0;
+        if (error) status[key] = 'error';
+        else if (code !== 200 && code !== 206) status[key] = String(code);
+        else {
+          const image = bytes && bytes.length >= 12 && ((bytes[0] === 255 && bytes[1] === 216) ||
+            (bytes[0] === 137 && bytes[1] === 80) || (bytes[0] === 71 && bytes[1] === 73) ||
+            (bytes[0] === 82 && bytes[8] === 87));
+          status[key] = image ? 'image' : 'other';
+        }
+        if (keys.every(name => status[name] !== 'timeout')) finish();
+      }
+      try { $httpClient.get(options, received); } catch (_) { received(true); }
+    }
   }
 
   function expandProfile(data, converted) {
@@ -596,7 +670,7 @@
       main: slots.length, added: 0, pending: 0, dates: 0};
     // 仅展开指定样本，最多并行查询四段。第一段使用主页已有播放信息。
     if (codes.length < 2 || codes.length > 5 || !slots.length) {
-      if (detail) report('native14 grid detail fallback=incomplete');
+      if (detail) report('native15 grid detail fallback=incomplete');
       else recordProfile(stats);
       return fallback;
     }
@@ -619,10 +693,12 @@
         if (grid) {
           const body = JSON.stringify(data, (key, value) => value === post ? grid : value);
           result = {body};
-          report('native14 grid ' + (detail ? 'detail' : 'profile') + ' tiles=' + grid.pic_num +
-            ' videos=' + codes.length);
+          const label = 'native15 grid ' + (detail ? 'detail' : 'profile') + ' tiles=' + grid.pic_num +
+            ' videos=' + codes.length;
+          if (detail) return checkGridImages(grid, result, label);
+          report(label);
         } else if (!detail && ready.length) {
-          if (gridMode) report('native14 grid profile fallback=cards ready=' + ready.length);
+          if (gridMode) report('native15 grid profile fallback=cards ready=' + ready.length);
           const expanded = statuses.slice();
           expanded.splice(beforeOriginal ? position : position + 1, 0, ...ready);
           result = {body: JSON.stringify({...data, statuses: expanded})};
@@ -630,11 +706,11 @@
           stats.dates = new Set([post.created_at, ...ready.map(row => row.created_at)]).size - 1;
         }
       } catch (_) {
-        report('native14 media conversion-error');
+        report('native15 media conversion-error');
       }
       stats.pending = remaining;
       if (!detail) recordProfile(stats);
-      else if (result === fallback) report('native14 grid detail fallback=original ready=' + rows.filter(Boolean).length);
+      else if (result === fallback) report('native15 grid detail fallback=original ready=' + rows.filter(Boolean).length);
       $done(result);
     }
     if (typeof setTimeout === 'function') setTimeout(finish, 4200);
@@ -664,7 +740,7 @@
     const oids = videoIds(post, codes);
     const oid = oids[index];
     const slots = playbackSlots(post.page_info);
-    const label = 'native14 card item=' + (index + 1) + '/' + codes.length;
+    const label = 'native15 card item=' + (index + 1) + '/' + codes.length;
     if (!slots.length || !oid || oids.indexOf(oid) !== index || oid === identity(post.page_info)) {
       return report(label + ' swap=0 no-match');
     }
@@ -692,12 +768,12 @@
     if (cardsMode) {
       if (index) return cardDetail(post, data, index);
       if (gridMode) return loadMedia(data, post, -1, {});
-      return report('native14 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
+      return report('native15 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
     }
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const count = codes.length || videos.length;
-    if (count < 2) return report('native14 detail swap=0 no-list');
+    if (count < 2) return report('native15 detail swap=0 no-list');
     const picture = pictureView(post, codes);
     const oids = videoIds(post, codes);
     const turn = nextTurn(count, !!picture, codes, oids);
@@ -744,8 +820,8 @@
     const target = isDetail && detailTarget($request.url);
     if (isDetail && !target) return {};
     const index = isDetail ? selectedCard() || target.index : 0;
-    const context = index ? 'native14 card item=' + (index + 1) + ' swap=0 ' :
-      isDetail ? 'native14 detail swap=0 ' : '';
+    const context = index ? 'native15 card item=' + (index + 1) + ' swap=0 ' :
+      isDetail ? 'native15 detail swap=0 ' : '';
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
     try {
@@ -805,7 +881,7 @@
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native14 conversion-error');
+    result = report('native15 conversion-error');
   }
   if (result !== pending) $done(result);
 })();
