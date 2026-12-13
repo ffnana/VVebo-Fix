@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native12。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native13。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -9,14 +9,67 @@
     return {};
   }
 
-  function sampleDetail(url) {
-    if (!sample || !detailPath.test(url)) return false;
-    const ids = url.slice(url.indexOf('?') + 1).split('&').filter(part => /^(?:id|mid)=/.test(part));
-    return ids.length > 0 && ids.every(part => part.slice(part.indexOf('=') + 1) === sample);
+  function localId(index) {
+    return 8800000000000000 + Number(sample.slice(-13)) * 10 + (9 - index);
+  }
+
+  function detailTarget(url) {
+    if (!sample || !cardPath.test(url)) return null;
+    const parts = url.slice(url.indexOf('?') + 1).split('&');
+    const keys = parts.filter(part => /^(?:id|mid|mblogid|bid)=/.test(part));
+    if (!keys.length) return null;
+    const values = keys.map(part => part.slice(part.indexOf('=') + 1));
+    for (let index = 0; index <= (cardsMode ? 4 : 0); index++) {
+      const id = index ? String(localId(index)) : sample;
+      const bid = shortMid(id);
+      if (values.every(value => value === id || value === bid)) return {index, parts};
+    }
+    return null;
+  }
+
+  // 用 Surge 请求编号配对详情，避免快速切换时把另一段的响应交给当前卡片。
+  function requestKey() {
+    const id = String($request.id || '');
+    return /^[a-zA-Z0-9_-]{1,96}$/.test(id) ? 'vvebo_card_' + id : '';
+  }
+
+  function selectedCard() {
+    const key = requestKey();
+    if (!key || !cardsMode) return 0;
+    try {
+      const raw = $persistentStore.read(key);
+      if (!raw) return 0;
+      $persistentStore.write(null, key);
+      const saved = JSON.parse(raw);
+      const age = Date.now() - saved.time;
+      if (saved.sample === sample && age >= 0 && age < 60000 &&
+          Number.isInteger(saved.index) && saved.index >= 1 && saved.index <= 4) return saved.index;
+    } catch (_) { /* 无配对信息时显示原帖。 */ }
+    return 0;
+  }
+
+  function cardRequest(url) {
+    if (!cardsMode || $request.method !== 'GET') return {};
+    const target = detailTarget(url);
+    if (!target || !target.index) return {};
+    const {index, parts} = target;
+    const isDetail = detailPath.test(url);
+    let paired = false;
+    if (isDetail && requestKey()) {
+      const saved = JSON.stringify({sample, index, time: Date.now()});
+      try { paired = !!$persistentStore.write(saved, requestKey()); } catch (_) { /* 回退到原帖。 */ }
+    }
+    const query = parts.map(part => {
+      if (/^(?:id|mid)=/.test(part)) return part.split('=')[0] + '=' + sample;
+      if (/^(?:bid|mblogid)=/.test(part)) return part.split('=')[0] + '=' + shortMid(sample);
+      return part;
+    });
+    report('native13 card ' + (isDetail ? 'detail paired=' + Number(paired) : 'comments') + ' item=' + (index + 1));
+    return {url: url.slice(0, url.indexOf('?') + 1) + query.join('&')};
   }
 
   function rewriteRequest(url) {
-    if (detailPath.test(url)) return {}; // 兼容旧模块的详情请求规则。
+    if (cardPath.test(url)) return cardRequest(url);
     if (/^https:\/\/api\.weibo\.cn\/__vvebo_probe__\//.test(url)) return {response: {status: 410}};
     const match = url.match(/[?&]uid=([1-9]\d*)(?:&|$)/);
     if (url.indexOf('/2/remind/unread_count?') >= 0) {
@@ -85,6 +138,7 @@
   const sample = /^[1-9]\d{7,21}$/.test(args[0]) ? args[0] : '';
   const cardsMode = args[1] === 'cards';
   const detailPath = /^https:\/\/api\.weibo\.cn\/2\/statuses\/show(?:\.json)?(?:\?|$)/;
+  const cardPath = /^https:\/\/api\.weibo\.cn\/2\/(?:statuses\/show|comments\/(?:show|build_comments))(?:\.json)?\?/;
 
   function identity(item) {
     if (!item || typeof item !== 'object') return '';
@@ -314,7 +368,7 @@
     if (valid) index = repeat || retry ? last.index : (last.index + 1) % size;
     const name = index === count ? 'photo' : (index + 1) + '/' + count;
     const distinct = new Set(oids.filter(Boolean)).size;
-    const label = 'native12 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
+    const label = 'native13 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
     const previous = valid && Array.isArray(last.fingerprints) ? last.fingerprints : [];
     function save(success, fingerprints) {
       if (repeat && !success) return;
@@ -406,7 +460,7 @@
     for (const slot of playbackSlots(card)) slot.obj[slot.key] = stream;
     if (!updateCover(card, info.cover_image)) return null;
     updateCard(card, oids[index], codes[index], info);
-    const id = 8800000000000000 + Number(sample.slice(-13)) * 10 + (9 - index);
+    const id = localId(index);
     const bid = shortMid(id);
     const title = '〔本地视频 ' + (index + 1) + '/' + codes.length + '〕';
     const offset = beforeOriginal ? codes.length - index : -index;
@@ -430,19 +484,10 @@
     return row;
   }
 
-  function markedPost(post, added) {
-    const view = {...post};
-    const marker = '〔V12 加载 ' + added + ' 段〕';
-    for (const key of ['text', 'text_raw']) {
-      if (typeof post[key] === 'string') view[key] = marker + '\n' + post[key];
-    }
-    return view;
-  }
-
   // 在详情日志中带上最近一次命中样本的主页统计，按样本编号和时间核对。
-  const profileKey = 'vvebo_native12_profile';
+  const profileKey = 'vvebo_native13_profile';
   function recordProfile(stats) {
-    report('native12 profile ' + profileSummary(stats));
+    report('native13 profile ' + profileSummary(stats));
     try {
       $persistentStore.write(JSON.stringify({...stats, sample, time: Date.now()}), profileKey);
     } catch (_) { /* 统计写入失败时照常返回时间线。 */ }
@@ -500,14 +545,13 @@
         const ready = rows.filter(row => row && !existing.has(row.idstr));
         if (ready.length) {
           const expanded = statuses.slice();
-          expanded[position] = markedPost(post, ready.length);
           expanded.splice(beforeOriginal ? position : position + 1, 0, ...ready);
           result = {body: JSON.stringify({...data, statuses: expanded})};
           stats.added = ready.length;
           stats.dates = new Set([post.created_at, ...ready.map(row => row.created_at)]).size - 1;
         }
       } catch (_) {
-        report('native12 profile conversion-error');
+        report('native13 profile conversion-error');
       }
       stats.pending = remaining;
       recordProfile(stats);
@@ -535,14 +579,44 @@
     return pending;
   }
 
-  function patchDetail(post, data) {
+  function cardDetail(post, data, index) {
+    const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
+    const oids = videoIds(post, codes);
+    const oid = oids[index];
+    const slots = playbackSlots(post.page_info);
+    const label = 'native13 card item=' + (index + 1) + '/' + codes.length;
+    if (!slots.length || !oid || oids.indexOf(oid) !== index || oid === identity(post.page_info)) {
+      return report(label + ' swap=0 no-match');
+    }
+    requestVideo(oid, slots, (error, stream, info) => {
+      let result = {};
+      if (!error) {
+        try {
+          const row = playbackRow(post, index, codes, oids, stream, info, false);
+          if (row) {
+            const original = {...post};
+            removeVideoLinks(original, codes);
+            if (original.text) row.text += '\n' + original.text;
+            if (original.text_raw) row.text_raw += '\n' + original.text_raw;
+            result = {body: JSON.stringify(data, (key, value) => value === post ? row : value)};
+          } else error = 'no-cover';
+        } catch (_) { error = 'invalid-card'; }
+      }
+      report(label + (error ? ' swap=0 ' + error : ' swap=1'));
+      $done(result);
+    });
+    return pending;
+  }
+
+  function patchDetail(post, data, index) {
     if (cardsMode) {
-      return report('native12 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
+      if (index) return cardDetail(post, data, index);
+      return report('native13 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
     }
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const count = codes.length || videos.length;
-    if (count < 2) return report('native12 detail swap=0 no-list');
+    if (count < 2) return report('native13 detail swap=0 no-list');
     const picture = pictureView(post, codes);
     const oids = videoIds(post, codes);
     const turn = nextTurn(count, !!picture, codes, oids);
@@ -585,8 +659,12 @@
   }
 
   function convert(response) {
-    const context = sampleDetail($request.url) ? 'native12 detail swap=0 ' : '';
-    if (detailPath.test($request.url) && !context) return {};
+    const isDetail = detailPath.test($request.url);
+    const target = isDetail && detailTarget($request.url);
+    if (isDetail && !target) return {};
+    const index = isDetail ? selectedCard() || target.index : 0;
+    const context = index ? 'native13 card item=' + (index + 1) + ' swap=0 ' :
+      isDetail ? 'native13 detail swap=0 ' : '';
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
     try {
@@ -599,10 +677,10 @@
       const code = String(data.error_code || '');
       return report(context + 'api-error=' + (/^\d{1,10}$/.test(code) ? code : 'unknown'));
     }
-    if (detailPath.test($request.url)) {
+    if (isDetail) {
       const root = data.data || {};
       const post = [data, root, data.status, root.status, data.mblog, root.mblog].find(isSample);
-      return post ? patchDetail(post, data) : report(context + 'no-post');
+      return post ? patchDetail(post, data, index) : report(context + 'no-post');
     }
     if (Array.isArray(data.statuses)) return expandProfile(data, false);
     const page = Array.isArray(data.cards) ? data : data.data;
@@ -646,7 +724,7 @@
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native12 conversion-error');
+    result = report('native13 conversion-error');
   }
   if (result !== pending) $done(result);
 })();

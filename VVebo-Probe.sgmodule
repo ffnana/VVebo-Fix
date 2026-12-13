@@ -1,13 +1,14 @@
 #!name=VVebo 播放来源诊断
-#!desc=native12。含主页修复。博主主页的原帖标注附加数量，各段使用原生视频卡片。播放信息来自微博 H5。
+#!desc=native13。含主页修复。博主主页和详情页按所选分段播放。播放信息来自微博 H5。
 #!arguments=sample:0,layout:cards
-#!arguments-desc=sample 填微博数字编号，0 关闭。layout 填 cards 在主页分段播放，填 rotate 恢复详情轮换。本地卡片只点封面，互动请用原帖。
+#!arguments-desc=sample 填微博数字编号，0 关闭。layout 填 cards 在主页分段播放，填 rotate 恢复详情轮换。本地视频可点开查看，互动请用原帖。
 
 [Script]
-VVebo-Probe-Account = type=http-request, pattern=^https://api\.weibo\.cn/2/remind/unread_count\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native12
-VVebo-Probe-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native12, debug=true
-VVebo-Probe-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native12, requires-body=true, max-size=2097152, timeout=6, debug=true, argument="{{{sample}}}|{{{layout}}}"
-VVebo-Probe-Detail = type=http-response, pattern=^https://api\.weibo\.cn/2/statuses/show(?:\.json)?(?:\?|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native12, timeout=6, requires-body=true, max-size=2097152, debug=true, argument="{{{sample}}}|{{{layout}}}"
+VVebo-Probe-Account = type=http-request, pattern=^https://api\.weibo\.cn/2/remind/unread_count\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native13
+VVebo-Probe-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native13, debug=true
+VVebo-Probe-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native13, requires-body=true, max-size=2097152, timeout=6, debug=true, argument="{{{sample}}}|{{{layout}}}"
+VVebo-Probe-Card = type=http-request, pattern=^https://api\.weibo\.cn/2/(?:statuses/show|comments/(?:show|build_comments))(?:\.json)?\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native13, debug=true, argument="{{{sample}}}|{{{layout}}}"
+VVebo-Probe-Detail = type=http-response, pattern=^https://api\.weibo\.cn/2/statuses/show(?:\.json)?(?:\?|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native13, timeout=6, requires-body=true, max-size=2097152, debug=true, argument="{{{sample}}}|{{{layout}}}"
 
 [MITM]
 hostname = %APPEND% api.weibo.cn
