@@ -1,13 +1,13 @@
 #!name=VVebo 播放来源诊断
-#!desc=native7。含主页修复。在指定微博详情中按视频编号向微博 H5 请求第二段的播放地址和封面，供原生播放器使用。
+#!desc=native8。含主页修复。在指定微博详情中按次轮换视频和图片，视频信息来自微博 H5。
 #!arguments=sample:0
 #!arguments-desc=填入微博数字编号。设为 0 即可关闭原生播放测试。
 
 [Script]
-VVebo-Probe-Account = type=http-request, pattern=^https://api\.weibo\.cn/2/remind/unread_count\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native7
-VVebo-Probe-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native7, debug=true
-VVebo-Probe-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native7, requires-body=true, max-size=2097152, debug=true, argument="{{{sample}}}"
-VVebo-Probe-Detail = type=http-response, pattern=^https://api\.weibo\.cn/2/statuses/show(?:\.json)?(?:\?|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native7, timeout=6, requires-body=true, max-size=2097152, debug=true, argument="{{{sample}}}"
+VVebo-Probe-Account = type=http-request, pattern=^https://api\.weibo\.cn/2/remind/unread_count\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native8
+VVebo-Probe-Request = type=http-request, pattern=^https://api\.weibo\.cn/2/statuses/user_timeline\?, script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native8, debug=true
+VVebo-Probe-Response = type=http-response, pattern=^https://api\.weibo\.cn/2/profile/statuses/tab\?.*\bcontainerid=230413[0-9]+_-_WEIBO_SECOND_PROFILE_WEIBO(?:&|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native8, requires-body=true, max-size=2097152, debug=true
+VVebo-Probe-Detail = type=http-response, pattern=^https://api\.weibo\.cn/2/statuses/show(?:\.json)?(?:\?|$), script-path=https://raw.githubusercontent.com/ffnana/VVebo-Fix/main/VVebo-Probe.js?v=native8, timeout=6, requires-body=true, max-size=2097152, debug=true, argument="{{{sample}}}"
 
 [MITM]
 hostname = %APPEND% api.weibo.cn

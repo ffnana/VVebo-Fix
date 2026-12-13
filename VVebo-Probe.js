@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native7。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native8。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -100,24 +100,22 @@
     return /\.(?:mp4|m3u8|m4v)(?:\?|$)/i.test(url) || /^https:\/\/[\w.-]+\.weibocdn\.com\//i.test(url) ? url : '';
   }
 
-  // 地址全文只在内存里比较。日志只输出预设字段名和分类结果。
+  // 只比较内存里的地址。
   function addressKey(url) {
     return url.trim().replace(/^https?:/i, '').split('#')[0];
   }
 
-  const publicNames = new Set(fields.concat([
-    'url_struct', 'url_objects', 'long_url', 'object', 'data', 'urls', 'stream',
-    'stream_url', 'media_info', 'play_info', 'playback_list', 'video_info', 'video',
-    'video_list', 'videos', 'pic_infos', 'pics', 'mix_media_info', 'mix_media_ids',
-    'items', 'url', 'hd_url', 'mp4_url', 'mp4_1080p_mp4', 'page_info', 'user',
-    'cover', 'thumbnail_pic', 'original_pic', 'bmiddle_pic', 'annotations', 'pic_ids',
-    'pic_video', 'pic_video_info', 'live_photo', 'live_photo_info', 'video_hd',
-    'media', 'media_list', 'video_play_info', 'pic_video_url', 'pic_video_code'
-  ]));
-
-  function locationName(key) {
-    if (publicNames.has(key)) return key;
-    return /^\d+$/.test(key) ? '[]' : '*';
+  function videoIdAt(post, codes, index) {
+    if (!codes[index]) return '';
+    const records = asList(post.url_struct);
+    const matching = records.filter(item => shortCode(item) === codes[index]);
+    const ids = new Set(matching.map(identity).filter(Boolean));
+    if (ids.size !== 1) return '';
+    const oid = [...ids][0];
+    const main = post.page_info;
+    if (identity(main) === oid || identity(main && main.media_info) === oid) return '';
+    if (records.some(item => shortCode(item) === codes[0] && identity(item) === oid)) return '';
+    return oid;
   }
 
   function mixedVideos(post) {
@@ -127,103 +125,33 @@
     return videos.length ? videos : asList(post.pics).filter(item => item.type === 'video');
   }
 
-  function secondEntry(videos, codes, expectedId) {
+  function localVideo(videos, codes, index, oid, slots) {
     const matches = videos.filter(item => {
       const code = shortCode(item) || shortCode(item.data);
       const id = identity(item) || identity(item.data);
-      return (codes[1] && code === codes[1]) || (expectedId && id === expectedId);
+      return (code && code === codes[index]) || (oid && id === oid);
     });
-    if (matches.length) return matches.length === 1 ? matches[0] : null;
-    if (codes.length && codes.length !== videos.length) return null;
-    // 无编号时，只使用与短链顺序一致的完整列表。
-    if (codes.length && videos.some((item, index) => {
+    if (matches.length > 1) return null;
+    const ordered = !codes.length || (videos.length === codes.length && videos.every((item, i) => {
       const code = shortCode(item) || shortCode(item.data);
-      return code && code !== codes[index];
-    })) return null;
-    return videos[1];
-  }
-
-  function findSecond(post, codes, slots, videos) {
-    const records = asList(post.url_struct);
-    const first = records.find(item => shortCode(item) === codes[0]);
-    const second = records.find(item => shortCode(item) === codes[1]);
-    const entry = secondEntry(videos, codes, identity(second));
-    const target = identity(second) || identity(entry) || identity(entry && entry.data);
-    const main = post.page_info || {};
-    const mainIds = [identity(first), identity(main), identity(main.media_info)].filter(Boolean);
-    const code1 = codes[0] || '';
-    const code2 = codes[1] || '';
-    const firstURLs = new Set(slots.map(slot => addressKey(slot.value)));
-    const firstPaths = new Set([...firstURLs].map(url => url.split('?')[0]));
-    const groups = new Map();
-    const seen = new Set();
-    let selected = '';
-
-    function classify(node, inherited) {
-      const code = shortCode(node) || shortCode(node.url);
-      const id = identity(node);
-      if (inherited === 'other' || inherited === 'first') return inherited;
-      if ((code && code === code1) || (id && mainIds.includes(id))) return 'first';
-      if ((code && code2 && code !== code2) || (id && target && id !== target)) return 'other';
-      if ((code && code === code2) || (id && id === target)) return 'second';
-      return inherited;
+      return !code || code === codes[i];
+    }));
+    const entry = matches[0] || (ordered && videos[index]);
+    if (!entry) return null;
+    const data = entry.data || entry;
+    const card = data.page_info || data;
+    for (const item of [entry, data, card]) {
+      const code = shortCode(item);
+      const id = identity(item);
+      if (code && codes[index] && code !== codes[index]) return null;
+      if (id && oid && id !== oid) return null;
     }
-
-    function candidate(value, relation, path) {
-      const url = streamURL(value);
-      if (!url) return;
-      const key = addressKey(url);
-      const samePath = firstPaths.has(key.split('?')[0]);
-      const kind = firstURLs.has(key) ? 'repeat' : samePath ? 'query' : 'distinct';
-      const field = path[path.length - 1];
-      const playable = /\.(mp4|m4v|m3u8)(?:[?#]|$)/i.test(url) || fields.includes(field) ||
-        ['hd_url', 'mp4_url', 'mp4_1080p_mp4'].includes(field);
-      const label = kind + '/' + relation + '/' + (playable ? 'video' : 'other') + '/' + path.join('.');
-      groups.set(label, (groups.get(label) || 0) + 1);
-      seen.add(key);
-      if (selected || !playable || relation !== 'second' || kind === 'repeat') return;
-      // 同路径的查询参数可能只表示格式或时效，必须有独立编号佐证。
-      if (samePath && !(target && videoId(url) === target)) return;
-      selected = url;
+    const paths = new Set(slots.map(slot => addressKey(slot.value).split('?')[0]));
+    for (const slot of playbackSlots(card)) {
+      const stream = streamURL(slot.value);
+      if (stream && !paths.has(addressKey(stream).split('?')[0])) return {card, stream};
     }
-
-    function visit(node, path, inherited) {
-      if (!node || typeof node !== 'object' || path.length > 9) return;
-      if (['pic', 'image', 'photo'].includes(node.type)) return;
-      const relation = path.length ? classify(node, inherited) : 'unknown';
-      for (const [key, value] of Object.entries(node)) {
-        if (['retweeted_status', 'user', 'pic_infos', 'cover', 'page_pic', 'thumbnail_pic', 'original_pic', 'bmiddle_pic'].includes(key)) continue;
-        if (!path.length && key === 'page_info') continue;
-        const nextPath = path.concat(locationName(key));
-        let linked = relation;
-        if (path.length && (videoId(key) || shortCode(key) || key === codes[1])) {
-          linked = classify({id: key, short_url: key === codes[1] ? 'https://t.cn/' + key : key}, relation);
-        }
-        if (typeof value === 'string') {
-          if (path.length && !path.includes('user')) linked = classify({url: value}, linked);
-          candidate(value, linked, nextPath);
-        } else if (value && typeof value === 'object') {
-          visit(value, nextPath, linked);
-        }
-      }
-    }
-    // 优先检查选中的混排条目。短链或编号冲突时保留原视频。
-    if (entry && (!target || !mainIds.includes(target))) visit(entry, ['mixed'], 'second');
-    if (!selected) visit(post, [], 'unknown');
-    const compact = [...groups.keys()].slice(0, 4).join(',') || 'none';
-    return {url: selected, total: seen.size, compact, id2: Number(!!target), entry};
-  }
-
-  function secondId(post, codes) {
-    if (!codes[1]) return '';
-    const records = asList(post.url_struct);
-    const ids = new Set(records.filter(item => shortCode(item) === codes[1]).map(identity).filter(Boolean));
-    if (ids.size !== 1) return '';
-    const oid = [...ids][0];
-    const main = post.page_info;
-    if (identity(main) === oid || identity(main.media_info) === oid) return '';
-    if (records.some(item => shortCode(item) === codes[0] && identity(item) === oid)) return '';
-    return oid;
+    return null;
   }
 
   function publicStream(info, slots) {
@@ -249,7 +177,7 @@
   }
 
   // 微博 H5 公开播放信息。只传视频编号，不复制 VVebo 请求头、查询参数或正文。
-  function fetchSecond(data, post, oid, slots) {
+  function fetchVideo(data, post, oid, slots, turn) {
     const origin = 'https://h5.video.weibo.com';
     const page = '/show/' + oid;
     const options = {
@@ -261,8 +189,9 @@
       body: 'data=' + encodeURIComponent(JSON.stringify({Component_Play_Playinfo: {oid}})),
       timeout: 3, 'auto-cookie': false, 'auto-redirect': false
     };
-    const prefix = 'native7 detail source=h5 main=' + slots.length;
+    const prefix = turn.label + ' source=h5 main=' + slots.length;
     function fallback(reason) {
+      turn.save(false);
       $done(report(prefix + ' swap=0 ' + reason));
     }
     $httpClient.post(options, (error, response, body) => {
@@ -280,6 +209,7 @@
         for (const slot of slots) slot.obj[slot.key] = stream;
         const cover = updateCover(post.page_info, info.cover_image);
         result = {body: JSON.stringify(data)};
+        turn.save(true);
         report(prefix + ' swap=1 cover=' + cover);
       } catch (_) {
         return fallback('invalid-data');
@@ -293,45 +223,111 @@
       [post.idstr, post.mid, post.id].some(id => String(id) === sample);
   }
 
-  function patchPost(post, detailData) {
-    if (!isSample(post)) return false;
+  // 详情请求才轮换。仅保存样本编号、位置、时间和重试状态。
+  function nextTurn(count, pictures) {
+    const key = 'vvebo_native8_turn';
+    const now = Date.now();
+    const size = count + Number(pictures);
+    function readTurn() {
+      try {
+        return JSON.parse($persistentStore.read(key) || 'null');
+      } catch (_) { return null; }
+    }
+    const last = readTurn();
+    const age = last ? now - last.time : -1;
+    const valid = last && last.sample === sample && last.count === count && last.size === size &&
+      Number.isInteger(last.index) && last.index >= 0 && last.index < size && age >= 0 && age < 1800000;
+    // 合并短时间内的重复加载。单段失败后重试一次，再继续下一段。
+    const repeat = valid && age < 1500;
+    const retry = valid && last.retry;
+    let index = 1;
+    if (valid) index = repeat || retry ? last.index : (last.index + 1) % size;
+    const name = index === count ? 'photo' : (index + 1) + '/' + count;
+    const label = 'native8 detail item=' + name + ' photos=' + Number(pictures);
+    function save(success) {
+      if (repeat && !success) return;
+      try {
+        const current = readTurn();
+        if (current && current.time > now && current.time <= Date.now()) return;
+        if (!success && current && current.sample === sample && current.index === index &&
+          current.time >= now - 1500 && !current.retry) return;
+        const state = {sample, count, size, index, time: repeat ? last.time : now, retry: !success && !retry};
+        $persistentStore.write(JSON.stringify(state), key);
+      } catch (_) { /* 本次仍然可以播放。 */ }
+    }
+    return {index, label, save};
+  }
+
+  function photoIds(post) {
+    const ids = asList(post.pic_ids).slice();
+    if (!ids.length && post.pic_infos && typeof post.pic_infos === 'object' && !Array.isArray(post.pic_infos)) {
+      ids.push(...Object.keys(post.pic_infos));
+    }
+    if (!ids.length && Number(post.pic_num) === 1) {
+      const candidates = asList(post.mix_media_ids).filter(item =>
+        typeof item === 'string' && /^[a-z0-9_-]{18,48}$/i.test(item));
+      if (candidates.length === 1) return candidates;
+    }
+    return ids;
+  }
+
+  function showPictures(post, ids, pics) {
+    delete post.page_info;
+    delete post.mix_media_info;
+    delete post.mix_media_ids;
+    if (Array.isArray(post.pics)) post.pics = pics;
+    if (ids.length) post.pic_ids = ids;
+    post.pic_num = Math.max(ids.length, pics.length, asList(post.pic_urls).length, 1);
+  }
+
+  function patchDetail(post, data) {
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
+    const count = codes.length || videos.length;
+    if (count < 2) return report('native8 detail swap=0 no-list');
+    const ids = photoIds(post);
+    const pics = asList(post.pics).filter(pic => pic.type !== 'video');
+    const pictures = !!(ids.length || pics.length || asList(post.pic_urls).length || post.original_pic ||
+      post.thumbnail_pic || post.bmiddle_pic);
+    const turn = nextTurn(count, pictures);
+    if (turn.index === 0) {
+      turn.save(true);
+      return report(turn.label + ' source=original');
+    }
+    if (turn.index === count) {
+      showPictures(post, ids, pics);
+      const body = JSON.stringify(data);
+      turn.save(true);
+      report(turn.label + ' pics=' + post.pic_num);
+      return {body};
+    }
+    const oid = videoIdAt(post, codes, turn.index);
     let slots = playbackSlots(post.page_info);
-    const source = detailData ? 'detail' : 'profile';
-    const prefix = 'native7 ' + source + ' videos=' + videos.length +
-      ' main=' + slots.length + ' short=' + codes.length;
-    if (codes.length < 2 && videos.length < 2) {
-      report(prefix + ' swap=0');
-      return false;
+    const local = localVideo(videos, codes, turn.index, oid, slots);
+    if (local && !post.page_info && local.card.object_type === 'video') {
+      post.page_info = local.card;
+      slots = playbackSlots(post.page_info);
     }
-    const match = findSecond(post, codes, slots, videos);
-    // 部分混排响应只在视频条目内提供完整的视频卡片。
-    if (match.url && !post.page_info && match.entry) {
-      const data = match.entry.data || match.entry;
-      const card = data.page_info || data;
-      const nested = playbackSlots(card);
-      if (card.object_type === 'video' && nested.some(slot => streamURL(slot.value) === match.url)) {
-        post.page_info = card;
-        slots = nested;
-      }
+    if (local && slots.length) {
+      for (const slot of slots) slot.obj[slot.key] = local.stream;
+      const pic = local.card.page_pic;
+      const cover = updateCover(post.page_info, (pic && pic.url) || pic || local.card.cover_image);
+      const body = JSON.stringify(data);
+      turn.save(true);
+      report(turn.label + ' source=local swap=1 cover=' + cover);
+      return {body};
     }
-    const swap = !!match.url && slots.length > 0;
-    if (!swap && detailData && slots.length && sampleDetail($request.url)) {
-      const oid = secondId(post, codes);
-      if (oid) {
-        fetchSecond(detailData, post, oid, slots);
-        return pending;
-      }
+    if (oid && slots.length) {
+      fetchVideo(data, post, oid, slots, turn);
+      return pending;
     }
-    if (swap) for (const slot of slots) slot.obj[slot.key] = match.url;
-    report(prefix + ' id2=' + match.id2 + ' extra=' + match.total + ' swap=' +
-      Number(swap) + ' match=' + match.compact);
-    return swap;
+    turn.save(false);
+    return report(turn.label + ' swap=0 main=' + slots.length + ' id=' + Number(!!oid));
   }
 
   function convert(response) {
-    const context = sampleDetail($request.url) ? 'native7 detail swap=0 ' : '';
+    const context = sampleDetail($request.url) ? 'native8 detail swap=0 ' : '';
+    if (detailPath.test($request.url) && !context) return {};
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
     try {
@@ -347,16 +343,9 @@
     if (detailPath.test($request.url)) {
       const root = data.data || {};
       const post = [data, root, data.status, root.status, data.mblog, root.mblog].find(isSample);
-      if (!post) return context ? report(context + 'no-post') : {};
-      const changed = patchPost(post, data);
-      if (changed === pending) return pending;
-      return changed ? {body: JSON.stringify(data)} : {};
+      return post ? patchDetail(post, data) : report(context + 'no-post');
     }
-    if (Array.isArray(data.statuses)) {
-      let changed = false;
-      for (const post of data.statuses) if (patchPost(post)) changed = true;
-      return changed ? {body: JSON.stringify(data)} : {};
-    }
+    if (Array.isArray(data.statuses)) return {};
     const page = Array.isArray(data.cards) ? data : data.data;
     if (!page || !Array.isArray(page.cards)) return report('no-cards');
 
@@ -388,7 +377,6 @@
     }
     // 保留服务端的空页、提示和未知格式，避免把它们伪造成正常的空时间线。
     if (!statuses.length) return {};
-    for (const post of statuses) patchPost(post);
     const result = { statuses, total_number: 100 };
     if (cursor != null) result.since_id = cursor;
     return { body: JSON.stringify(result) };
@@ -399,7 +387,7 @@
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native7 conversion-error');
+    result = report('native8 conversion-error');
   }
   if (result !== pending) $done(result);
 })();
