@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native8。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native9。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -105,17 +105,15 @@
     return url.trim().replace(/^https?:/i, '').split('#')[0];
   }
 
-  function videoIdAt(post, codes, index) {
-    if (!codes[index]) return '';
+  // 某些短链记录共用一个卡片编号，优先取各自播放页中的 fid。
+  function videoIds(post, codes) {
     const records = asList(post.url_struct);
-    const matching = records.filter(item => shortCode(item) === codes[index]);
-    const ids = new Set(matching.map(identity).filter(Boolean));
-    if (ids.size !== 1) return '';
-    const oid = [...ids][0];
-    const main = post.page_info;
-    if (identity(main) === oid || identity(main && main.media_info) === oid) return '';
-    if (records.some(item => shortCode(item) === codes[0] && identity(item) === oid)) return '';
-    return oid;
+    return codes.map(code => {
+      const matches = records.filter(item => shortCode(item) === code);
+      const links = matches.map(item => videoId(item.long_url)).filter(Boolean);
+      const ids = new Set(links.length ? links : matches.map(identity).filter(Boolean));
+      return ids.size === 1 ? [...ids][0] : '';
+    });
   }
 
   function mixedVideos(post) {
@@ -170,10 +168,74 @@
     if (typeof value !== 'string') return 0;
     const cover = value.replace(/^(?:http:)?\/\//i, 'https://');
     if (!/^https:\/\/(?:[a-z0-9-]+\.)+sinaimg\.cn\/[^\s\\?#]+\.(?:jpe?g|png|webp)(?:\?[^\s\\]*)?$/i.test(cover)) return 0;
-    if (typeof card.page_pic === 'string') card.page_pic = cover;
-    else if (card.page_pic && typeof card.page_pic.url === 'string') card.page_pic.url = cover;
-    else return 0;
+    if (card.page_pic && typeof card.page_pic === 'object') card.page_pic.url = cover;
+    else card.page_pic = cover;
+    const media = card.media_info || {};
+    for (const info of [card.pic_info, media.big_pic_info]) {
+      if (!info || typeof info !== 'object') continue;
+      if (typeof info.url === 'string') info.url = cover;
+      for (const size of Object.values(info)) {
+        if (size && typeof size.url === 'string') size.url = cover;
+      }
+    }
     return 1;
+  }
+
+  function updateCard(card, oid, code, info) {
+    if (!oid) return;
+    const media = card.media_info || {};
+    const rawId = String(info.media_id || '');
+    const mediaId = /^\d{16,24}$/.test(rawId) && (typeof info.media_id === 'string' ||
+      Number.isSafeInteger(info.media_id)) ? rawId : oid.split(':')[1];
+    const page = 'https://video.weibo.com/show?fid=' + oid;
+    card.object_id = oid;
+    card.oid = oid;
+    card.page_id = oid;
+    card.page_url = page;
+    if (code) card.short_url = 'https://t.cn/' + code;
+    for (const node of [card, media]) {
+      for (const key of ['id', 'idstr', 'fid', 'object_id', 'oid', 'page_id', 'video_id']) {
+        if (videoId(node[key])) node[key] = oid;
+      }
+      if (typeof node.h5_url === 'string') node.h5_url = page;
+      if (code && typeof node.url_short === 'string') node.url_short = card.short_url;
+      if (typeof node.media_id === 'number') {
+        if (Number.isSafeInteger(Number(mediaId))) node.media_id = Number(mediaId);
+      } else if (node === media || typeof node.media_id === 'string') node.media_id = mediaId;
+    }
+    const duration = Math.floor(Number(info.duration_time));
+    if (duration > 0 && Number.isFinite(duration)) {
+      media.duration = typeof media.duration === 'string' ? String(duration) : duration;
+    }
+  }
+
+  // 只把比较用的摘要保存在本机。忽略签名、时效等查询参数。
+  function fingerprint(value) {
+    if (!value) return '';
+    const path = addressKey(value).split('?')[0];
+    let hash = 2166136261;
+    for (let i = 0; i < path.length; i++) hash = Math.imul(hash ^ path.charCodeAt(i), 16777619);
+    return hash.toString(16);
+  }
+
+  function renderVideo(data, post, slots, turn, stream, info, source) {
+    for (const slot of slots) slot.obj[slot.key] = stream;
+    const card = post.page_info;
+    updateCard(card, turn.oid, turn.code, info);
+    const cover = updateCover(card, info.cover_image);
+    const image = cover && (card.page_pic.url || card.page_pic);
+    const current = [turn.oid, stream, image].map(fingerprint);
+    const changes = current.map((value, i) => {
+      const old = turn.previous[i];
+      return old && value ? Number(value !== old) : '-';
+    });
+    // 临时段号用来区分详情正文和视频卡片是否分别刷新。
+    if (typeof post.text === 'string') post.text += '\n〔视频 ' + turn.name + '〕';
+    const body = JSON.stringify(data);
+    turn.save(true, current);
+    report(turn.label + ' source=' + source + ' swap=1 cover=' + cover +
+      ' newId=' + changes[0] + ' newVideo=' + changes[1] + ' newCover=' + changes[2]);
+    return {body};
   }
 
   // 微博 H5 公开播放信息。只传视频编号，不复制 VVebo 请求头、查询参数或正文。
@@ -206,11 +268,7 @@
         if (info.is_paid) return fallback('paid');
         const stream = publicStream(info, slots);
         if (!stream) return fallback('no-distinct-mp4');
-        for (const slot of slots) slot.obj[slot.key] = stream;
-        const cover = updateCover(post.page_info, info.cover_image);
-        result = {body: JSON.stringify(data)};
-        turn.save(true);
-        report(prefix + ' swap=1 cover=' + cover);
+        result = renderVideo(data, post, slots, turn, stream, info, 'h5');
       } catch (_) {
         return fallback('invalid-data');
       }
@@ -223,9 +281,9 @@
       [post.idstr, post.mid, post.id].some(id => String(id) === sample);
   }
 
-  // 详情请求才轮换。仅保存样本编号、位置、时间和重试状态。
-  function nextTurn(count, pictures) {
-    const key = 'vvebo_native8_turn';
+  // 仅样本详情请求轮换，比较上次成功写入的视频卡片。
+  function nextTurn(count, pictures, codes, oids) {
+    const key = 'vvebo_native9_turn';
     const now = Date.now();
     const size = count + Number(pictures);
     function readTurn() {
@@ -243,19 +301,22 @@
     let index = 1;
     if (valid) index = repeat || retry ? last.index : (last.index + 1) % size;
     const name = index === count ? 'photo' : (index + 1) + '/' + count;
-    const label = 'native8 detail item=' + name + ' photos=' + Number(pictures);
-    function save(success) {
+    const distinct = new Set(oids.filter(Boolean)).size;
+    const label = 'native9 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
+    const previous = valid && Array.isArray(last.fingerprints) ? last.fingerprints : [];
+    function save(success, fingerprints) {
       if (repeat && !success) return;
       try {
         const current = readTurn();
         if (current && current.time > now && current.time <= Date.now()) return;
         if (!success && current && current.sample === sample && current.index === index &&
           current.time >= now - 1500 && !current.retry) return;
-        const state = {sample, count, size, index, time: repeat ? last.time : now, retry: !success && !retry};
+        const state = {sample, count, size, index, time: repeat ? last.time : now, retry: !success && !retry,
+          fingerprints: fingerprints || (success ? [] : previous)};
         $persistentStore.write(JSON.stringify(state), key);
       } catch (_) { /* 本次仍然可以播放。 */ }
     }
-    return {index, label, save};
+    return {index, name, label, save, previous, code: codes[index], oid: oids[index]};
   }
 
   function photoIds(post) {
@@ -284,12 +345,13 @@
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const count = codes.length || videos.length;
-    if (count < 2) return report('native8 detail swap=0 no-list');
+    if (count < 2) return report('native9 detail swap=0 no-list');
     const ids = photoIds(post);
     const pics = asList(post.pics).filter(pic => pic.type !== 'video');
     const pictures = !!(ids.length || pics.length || asList(post.pic_urls).length || post.original_pic ||
       post.thumbnail_pic || post.bmiddle_pic);
-    const turn = nextTurn(count, pictures);
+    const oids = videoIds(post, codes);
+    const turn = nextTurn(count, pictures, codes, oids);
     if (turn.index === 0) {
       turn.save(true);
       return report(turn.label + ' source=original');
@@ -301,7 +363,12 @@
       report(turn.label + ' pics=' + post.pic_num);
       return {body};
     }
-    const oid = videoIdAt(post, codes, turn.index);
+    const oid = turn.oid;
+    const main = post.page_info || {};
+    if (oid && (oids.indexOf(oid) !== turn.index || identity(main) === oid || identity(main.media_info) === oid)) {
+      turn.save(false);
+      return report(turn.label + ' swap=0 duplicate-id');
+    }
     let slots = playbackSlots(post.page_info);
     const local = localVideo(videos, codes, turn.index, oid, slots);
     if (local && !post.page_info && local.card.object_type === 'video') {
@@ -309,13 +376,11 @@
       slots = playbackSlots(post.page_info);
     }
     if (local && slots.length) {
-      for (const slot of slots) slot.obj[slot.key] = local.stream;
       const pic = local.card.page_pic;
-      const cover = updateCover(post.page_info, (pic && pic.url) || pic || local.card.cover_image);
-      const body = JSON.stringify(data);
-      turn.save(true);
-      report(turn.label + ' source=local swap=1 cover=' + cover);
-      return {body};
+      const info = {cover_image: (pic && pic.url) || pic || local.card.cover_image,
+        media_id: local.card.media_info && local.card.media_info.media_id,
+        duration_time: local.card.media_info && local.card.media_info.duration};
+      return renderVideo(data, post, slots, turn, local.stream, info, 'local');
     }
     if (oid && slots.length) {
       fetchVideo(data, post, oid, slots, turn);
@@ -326,7 +391,7 @@
   }
 
   function convert(response) {
-    const context = sampleDetail($request.url) ? 'native8 detail swap=0 ' : '';
+    const context = sampleDetail($request.url) ? 'native9 detail swap=0 ' : '';
     if (detailPath.test($request.url) && !context) return {};
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
@@ -387,7 +452,7 @@
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native8 conversion-error');
+    result = report('native9 conversion-error');
   }
   if (result !== pending) $done(result);
 })();
