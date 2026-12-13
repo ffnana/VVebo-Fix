@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native10。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native11。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -314,7 +314,7 @@
     if (valid) index = repeat || retry ? last.index : (last.index + 1) % size;
     const name = index === count ? 'photo' : (index + 1) + '/' + count;
     const distinct = new Set(oids.filter(Boolean)).size;
-    const label = 'native10 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
+    const label = 'native11 detail item=' + name + ' ids=' + distinct + ' photos=' + Number(pictures);
     const previous = valid && Array.isArray(last.fingerprints) ? last.fingerprints : [];
     function save(success, fingerprints) {
       if (repeat && !success) return;
@@ -373,22 +373,51 @@
     return view;
   }
 
-  // 给每段单独的本地播放条目。负编号不占用真实微博编号。
+  // 仅附加第 2 段及以后的视频。使用独立的正整数，避免负数被客户端过滤。
   function playbackRow(post, index, codes, oids, stream, info) {
     const card = JSON.parse(JSON.stringify(post.page_info));
-    if (index > 0) {
-      for (const slot of playbackSlots(card)) slot.obj[slot.key] = stream;
-      if (!updateCover(card, info.cover_image)) return null;
-      updateCard(card, oids[index], codes[index], info);
-    }
-    const id = -(Number(sample.slice(-13)) * 10 + 10 + index);
+    for (const slot of playbackSlots(card)) slot.obj[slot.key] = stream;
+    if (!updateCover(card, info.cover_image)) return null;
+    updateCard(card, oids[index], codes[index], info);
+    const id = 8900000000000000 + Number(sample.slice(-13)) * 10 + index;
     const title = '〔本地视频 ' + (index + 1) + '/' + codes.length + '〕';
-    return {
-      id, idstr: String(id), mid: String(id), user: post.user, created_at: post.created_at,
+    const row = {
+      id: typeof post.id === 'string' ? String(id) : id, idstr: String(id),
+      mid: typeof post.mid === 'number' ? id : String(id), user: post.user, created_at: post.created_at,
       text: title, text_raw: title, page_info: card, pic_num: 0, pic_ids: [],
-      source: 'VVebo 本地播放', comments_count: 0, reposts_count: 0, attitudes_count: 0,
-      isLongText: false, favorited: false, visible: post.visible
+      source: post.source, comments_count: 0, reposts_count: 0, attitudes_count: 0,
+      isLongText: false, favorited: false, visible: post.visible, can_edit: false
     };
+    const record = asList(post.url_struct).find(item => shortCode(item) === codes[index]);
+    if (record) row.url_struct = [{...record, object_id: oids[index]}];
+    return row;
+  }
+
+  // 在详情日志中带上最近一次命中样本的主页统计，按样本编号和时间核对。
+  const profileKey = 'vvebo_native11_profile';
+  function recordProfile(stats) {
+    report('native11 profile ' + profileSummary(stats));
+    try {
+      $persistentStore.write(JSON.stringify({...stats, sample, time: Date.now()}), profileKey);
+    } catch (_) { /* 统计写入失败时照常返回时间线。 */ }
+  }
+
+  function profileSummary(stats) {
+    return 'videos=' + stats.videos + ' ids=' + stats.ids + ' main=' + stats.main +
+      ' added=' + stats.added + ' pending=' + stats.pending;
+  }
+
+  function lastProfile() {
+    try {
+      const stats = JSON.parse($persistentStore.read(profileKey) || 'null');
+      if (!stats || stats.sample !== sample) return 'profile=none';
+      const age = Math.floor((Date.now() - stats.time) / 1000);
+      if (!Number.isSafeInteger(age) || age < 0 || age > 600) return 'profile=expired';
+      if (['videos', 'ids', 'main', 'added', 'pending'].every(key => Number.isSafeInteger(stats[key]))) {
+        return 'profile=' + age + 's ' + profileSummary(stats);
+      }
+    } catch (_) { /* 详情页独立于本地统计。 */ }
+    return 'profile=unknown';
   }
 
   function expandProfile(data, converted) {
@@ -401,17 +430,18 @@
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const oids = videoIds(post, codes);
     const slots = playbackSlots(post.page_info);
-    const distinct = new Set(oids.filter(Boolean)).size;
-    const prefix = 'native10 profile videos=' + codes.length + ' ids=' + distinct;
+    const stats = {videos: codes.length, ids: new Set(oids.filter(Boolean)).size,
+      main: slots.length, added: 0, pending: 0};
     // 仅展开指定样本，最多并行查询四段。第一段使用主页已有播放信息。
-    if (codes.length < 2 || codes.length > 5 || !slots.length ||
-        oids.slice(1).some((id, i) => !id || oids.indexOf(id) !== i + 1)) {
-      report(prefix + ' main=' + slots.length + ' rows=0');
+    if (codes.length < 2 || codes.length > 5 || !slots.length) {
+      recordProfile(stats);
       return fallback;
     }
-    const pictures = pictureView(post, codes);
+    const existing = new Set();
+    for (const item of statuses) {
+      if (item) for (const value of [item.id, item.idstr, item.mid]) existing.add(String(value));
+    }
     const rows = new Array(codes.length).fill(null);
-    if (pictures) rows[0] = playbackRow(post, 0, codes, oids);
     let remaining = codes.length - 1;
     let completed = false;
     function finish() {
@@ -419,20 +449,20 @@
       completed = true;
       let result = fallback;
       try {
-        const ready = rows.filter(Boolean);
-        if (ready.length > Number(!!pictures)) {
-          const original = pictures || post;
+        const ready = rows.filter(row => row && !existing.has(row.idstr));
+        if (ready.length) {
           // 保留原页最后一条的真实编号，供客户端继续翻页。
-          const group = position === statuses.length - 1 && position > 0 ? [...ready, original] : [original, ...ready];
           const expanded = statuses.slice();
-          expanded.splice(position, 1, ...group);
+          const insert = position === statuses.length - 1 && position > 0 ? position : position + 1;
+          expanded.splice(insert, 0, ...ready);
           result = {body: JSON.stringify({...data, statuses: expanded})};
+          stats.added = ready.length;
         }
-        report(prefix + ' rows=' + (result === fallback ? 0 : ready.length) +
-          ' photos=' + Number(!!pictures) + ' missing=' + (codes.length - ready.length - Number(!pictures)));
       } catch (_) {
-        report(prefix + ' rows=0 conversion-error');
+        report('native11 profile conversion-error');
       }
+      stats.pending = remaining;
+      recordProfile(stats);
       $done(result);
     }
     if (typeof setTimeout === 'function') setTimeout(finish, 4200);
@@ -446,6 +476,10 @@
         } catch (_) { rows[index] = null; }
         if (--remaining === 0) finish();
       }
+      if (!oids[index] || oids.indexOf(oids[index]) !== index || oids[index] === identity(post.page_info)) {
+        received('invalid-id');
+        continue;
+      }
       try {
         requestVideo(oids[index], slots, received);
       } catch (_) { received('request-error'); }
@@ -454,19 +488,21 @@
   }
 
   function patchDetail(post, data) {
+    if (cardsMode) {
+      return report('native11 detail original slots=' + playbackSlots(post.page_info).length + ' ' + lastProfile());
+    }
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     const count = codes.length || videos.length;
-    if (count < 2) return report('native10 detail swap=0 no-list');
+    if (count < 2) return report('native11 detail swap=0 no-list');
     const picture = pictureView(post, codes);
-    if (cardsMode && !picture) return {};
     const oids = videoIds(post, codes);
-    const turn = cardsMode ? null : nextTurn(count, !!picture, codes, oids);
-    if (cardsMode || turn.index === count) {
+    const turn = nextTurn(count, !!picture, codes, oids);
+    if (turn.index === count) {
       // 详情可能包在 data/status/mblog 内，只替换选中的原帖。
       const body = JSON.stringify(data, (key, value) => value === post ? picture : value);
-      if (turn) turn.save(true);
-      report((turn ? turn.label : 'native10 detail original') + ' pics=' + picture.pic_num);
+      turn.save(true);
+      report(turn.label + ' pics=' + picture.pic_num);
       return {body};
     }
     if (turn.index === 0) {
@@ -501,7 +537,7 @@
   }
 
   function convert(response) {
-    const context = sampleDetail($request.url) ? 'native10 detail swap=0 ' : '';
+    const context = sampleDetail($request.url) ? 'native11 detail swap=0 ' : '';
     if (detailPath.test($request.url) && !context) return {};
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
@@ -562,7 +598,7 @@
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native10 conversion-error');
+    result = report('native11 conversion-error');
   }
   if (result !== pending) $done(result);
 })();
