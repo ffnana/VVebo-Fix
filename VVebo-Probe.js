@@ -1,4 +1,4 @@
-// VVebo 原生播放测试 native6。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
+// VVebo 原生播放测试 native7。接口映射参照 suiyuran/stash 的 fix-vvebo-user-timeline.js。
 // 诊断仅输出固定标记、条数、HTTP 状态和数字错误码。
 (function () {
   const accountKey = 'vvebo_local_self_uid';
@@ -16,14 +16,7 @@
   }
 
   function rewriteRequest(url) {
-    if (detailPath.test(url)) {
-      if (!sampleDetail(url)) return {};
-      const query = url.slice(url.indexOf('?') + 1).split('&');
-      const params = query.filter(part => !/^mix_media_enable(?:=|$)/.test(part));
-      params.push('mix_media_enable=1');
-      report('native6 request mix=1');
-      return {url: url.slice(0, url.indexOf('?') + 1) + params.join('&')};
-    }
+    if (detailPath.test(url)) return {}; // 兼容旧模块的详情请求规则。
     if (/^https:\/\/api\.weibo\.cn\/__vvebo_probe__\//.test(url)) return {response: {status: 410}};
     const match = url.match(/[?&]uid=([1-9]\d*)(?:&|$)/);
     if (url.indexOf('/2/remind/unread_count?') >= 0) {
@@ -221,22 +214,93 @@
     return {url: selected, total: seen.size, compact, id2: Number(!!target), entry};
   }
 
-  const flag = Number(/[?&]mix_media_enable=1(?:&|$)/.test($request.url));
+  function secondId(post, codes) {
+    if (!codes[1]) return '';
+    const records = asList(post.url_struct);
+    const ids = new Set(records.filter(item => shortCode(item) === codes[1]).map(identity).filter(Boolean));
+    if (ids.size !== 1) return '';
+    const oid = [...ids][0];
+    const main = post.page_info;
+    if (identity(main) === oid || identity(main.media_info) === oid) return '';
+    if (records.some(item => shortCode(item) === codes[0] && identity(item) === oid)) return '';
+    return oid;
+  }
+
+  function publicStream(info, slots) {
+    const urls = info.urls || {};
+    const choices = [urls['高清 720P'], info.stream_url, urls['高清 1080P'], ...Object.values(urls)];
+    const paths = new Set(slots.map(slot => addressKey(slot.value).split('?')[0]));
+    for (const choice of choices) {
+      const url = streamURL(choice);
+      if (!/^https:\/\/(?:[a-z0-9-]+\.)+(?:weibocdn\.com|sinaimg\.cn)\/[^?#]+\.mp4(?:\?|$)/i.test(url)) continue;
+      if (!paths.has(addressKey(url).split('?')[0])) return url;
+    }
+    return '';
+  }
+
+  function updateCover(card, value) {
+    if (typeof value !== 'string') return 0;
+    const cover = value.replace(/^(?:http:)?\/\//i, 'https://');
+    if (!/^https:\/\/(?:[a-z0-9-]+\.)+sinaimg\.cn\/[^\s\\?#]+\.(?:jpe?g|png|webp)(?:\?[^\s\\]*)?$/i.test(cover)) return 0;
+    if (typeof card.page_pic === 'string') card.page_pic = cover;
+    else if (card.page_pic && typeof card.page_pic.url === 'string') card.page_pic.url = cover;
+    else return 0;
+    return 1;
+  }
+
+  // 微博 H5 公开播放信息。只传视频编号，不复制 VVebo 请求头、查询参数或正文。
+  function fetchSecond(data, post, oid, slots) {
+    const origin = 'https://h5.video.weibo.com';
+    const page = '/show/' + oid;
+    const options = {
+      url: origin + '/api/component?page=' + encodeURIComponent(page),
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: origin, Referer: origin + page, 'page-referer': page
+      },
+      body: 'data=' + encodeURIComponent(JSON.stringify({Component_Play_Playinfo: {oid}})),
+      timeout: 3, 'auto-cookie': false, 'auto-redirect': false
+    };
+    const prefix = 'native7 detail source=h5 main=' + slots.length;
+    function fallback(reason) {
+      $done(report(prefix + ' swap=0 ' + reason));
+    }
+    $httpClient.post(options, (error, response, body) => {
+      if (error || !response) return fallback('network-error');
+      if (Number(response.status) !== 200) return fallback('http=' + Number(response.status));
+      let result;
+      try {
+        const payload = JSON.parse(body);
+        const info = payload && payload.data && payload.data.Component_Play_Playinfo;
+        if (!info) return fallback('no-info');
+        if (info.oid !== oid || info.object_type !== 'video') return fallback('id-mismatch');
+        if (info.is_paid) return fallback('paid');
+        const stream = publicStream(info, slots);
+        if (!stream) return fallback('no-distinct-mp4');
+        for (const slot of slots) slot.obj[slot.key] = stream;
+        const cover = updateCover(post.page_info, info.cover_image);
+        result = {body: JSON.stringify(data)};
+        report(prefix + ' swap=1 cover=' + cover);
+      } catch (_) {
+        return fallback('invalid-data');
+      }
+      $done(result);
+    });
+  }
 
   function isSample(post) {
     return sample && post && !post.deleted && !post.is_deleted &&
       [post.idstr, post.mid, post.id].some(id => String(id) === sample);
   }
 
-  function patchPost(post, source) {
+  function patchPost(post, detailData) {
     if (!isSample(post)) return false;
     const videos = mixedVideos(post);
     const codes = [...new Set(asList(post.mix_media_ids).map(shortCode).filter(Boolean))];
     let slots = playbackSlots(post.page_info);
-    const playable = videos.filter(item => [item, item.data, item.data && item.data.page_info]
-      .some(card => playbackSlots(card).some(slot => streamURL(slot.value)))).length;
-    const prefix = 'native6 ' + source + ' flag=' + flag + ' videos=' + videos.length +
-      ' playable=' + playable + ' main=' + slots.length + ' short=' + codes.length;
+    const source = detailData ? 'detail' : 'profile';
+    const prefix = 'native7 ' + source + ' videos=' + videos.length +
+      ' main=' + slots.length + ' short=' + codes.length;
     if (codes.length < 2 && videos.length < 2) {
       report(prefix + ' swap=0');
       return false;
@@ -253,6 +317,13 @@
       }
     }
     const swap = !!match.url && slots.length > 0;
+    if (!swap && detailData && slots.length && sampleDetail($request.url)) {
+      const oid = secondId(post, codes);
+      if (oid) {
+        fetchSecond(detailData, post, oid, slots);
+        return pending;
+      }
+    }
     if (swap) for (const slot of slots) slot.obj[slot.key] = match.url;
     report(prefix + ' id2=' + match.id2 + ' extra=' + match.total + ' swap=' +
       Number(swap) + ' match=' + match.compact);
@@ -260,7 +331,7 @@
   }
 
   function convert(response) {
-    const context = sampleDetail($request.url) ? 'native6 detail flag=' + flag + ' swap=0 ' : '';
+    const context = sampleDetail($request.url) ? 'native7 detail swap=0 ' : '';
     if (response.status && response.status !== 200) return report(context + 'http=' + Number(response.status));
     let data;
     try {
@@ -277,11 +348,13 @@
       const root = data.data || {};
       const post = [data, root, data.status, root.status, data.mblog, root.mblog].find(isSample);
       if (!post) return context ? report(context + 'no-post') : {};
-      return patchPost(post, 'detail') ? {body: JSON.stringify(data)} : {};
+      const changed = patchPost(post, data);
+      if (changed === pending) return pending;
+      return changed ? {body: JSON.stringify(data)} : {};
     }
     if (Array.isArray(data.statuses)) {
       let changed = false;
-      for (const post of data.statuses) if (patchPost(post, 'profile')) changed = true;
+      for (const post of data.statuses) if (patchPost(post)) changed = true;
       return changed ? {body: JSON.stringify(data)} : {};
     }
     const page = Array.isArray(data.cards) ? data : data.data;
@@ -315,17 +388,18 @@
     }
     // 保留服务端的空页、提示和未知格式，避免把它们伪造成正常的空时间线。
     if (!statuses.length) return {};
-    for (const post of statuses) patchPost(post, 'profile');
+    for (const post of statuses) patchPost(post);
     const result = { statuses, total_number: 100 };
     if (cursor != null) result.since_id = cursor;
     return { body: JSON.stringify(result) };
   }
 
+  const pending = {}; // H5 回调负责完成详情响应。
   let result;
   try {
     result = typeof $response === 'undefined' ? rewriteRequest($request.url) : convert($response);
   } catch (_) {
-    result = report('native6 conversion-error');
+    result = report('native7 conversion-error');
   }
-  $done(result);
+  if (result !== pending) $done(result);
 })();
